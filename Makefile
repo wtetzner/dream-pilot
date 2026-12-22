@@ -24,7 +24,11 @@ toolchain:
 
 client:
 	"$(CARGO)" build --manifest-path client/Cargo.toml --target-dir "$(CARGO_TARGET)" --locked --release
-	cp "$(CARGO_TARGET)/release/$(CLIENT)" "$(CLIENT)"
+	cp "$(CARGO_TARGET)/release/$(CLIENT)" "$(BUILD)/$(CLIENT).new"
+	mv -f "$(BUILD)/$(CLIENT).new" "$(CLIENT)"
+ifeq ($(shell uname -s),Darwin)
+	@bash tools/macos_bundle.sh "$(BUILD)/DreamPilot.app" "$(CLIENT)" "$(BUILD)/gdemu/disc.cdi"
+endif
 
 export HOST SLOT VMS NAME PORT REPLACE DATA GDEMU_CATALOG
 

@@ -94,6 +94,14 @@ Run `dream-pilot` without arguments (or open the executable) to launch the
 Iced desktop application. The command-line interface is also available with
 the same executable.
 
+On macOS, the release archive also includes `DreamPilot.app`, which can be
+opened from Finder. `make client` creates the local app bundle under `build/`.
+Running the standalone `dream-pilot` executable without arguments launches
+its matching app bundle when available. On Linux, the archive includes a
+desktop entry and icon under `share/` for desktop integration. Install those
+files into your desktop's data directory and make `dream-pilot` available on
+`PATH` to use the launcher.
+
 Use **VMU files** to discover a Dreamcast, select its VMU slots, upload games or
 data, and download files. Use **Dreamcast games** to browse and launch games
 while the Dreamcast is running DreamPilot.

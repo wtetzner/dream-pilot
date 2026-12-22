@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=DreamPilot
+Comment=Manage Dreamcast games and VMU files
+Exec=dream-pilot
+Icon=dream-pilot
+Terminal=false
+Categories=Game;
+StartupWMClass=dream-pilot

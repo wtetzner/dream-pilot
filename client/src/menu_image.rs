@@ -17,12 +17,23 @@ const IP_HEADER: &[u8] = b"SEGA SEGAKATANA ";
 pub(super) fn default_template() -> Option<PathBuf> {
     let executable = std::env::current_exe().ok()?;
     let directory = executable.parent()?;
-    [
+    let mut candidates = vec![
         directory.join("disc.cdi"),
         directory.join("build/gdemu/disc.cdi"),
-    ]
-    .into_iter()
-    .find(|path| path.is_file())
+    ];
+    if directory.ends_with("Contents/MacOS") {
+        // A source-built bundle should use the latest CDI even if make disc
+        // was run after make client. Release bundles carry their own copy.
+        if let Some(build) = directory
+            .ancestors()
+            .nth(3)
+            .filter(|path| path.ends_with("build"))
+        {
+            candidates.push(build.join("gdemu/disc.cdi"));
+        }
+        candidates.push(directory.join("../Resources/disc.cdi"));
+    }
+    candidates.into_iter().find(|path| path.is_file())
 }
 
 fn sector_data(image: &[u8], session: usize, block: usize) -> Option<&[u8]> {

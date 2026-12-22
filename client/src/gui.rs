@@ -14,12 +14,25 @@ use iced::{
 };
 use std::{fmt, path::PathBuf};
 
+mod app_icon;
+
 pub(super) fn run() -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    if let Some(bundle) = app_icon::companion_bundle() {
+        return app_icon::launch_bundle(&bundle);
+    }
     iced::application(App::new, App::update, App::view)
         .title("DreamPilot")
-        .window_size((1110, 760))
-        .exit_on_close_request(false)
-        .subscription(|_: &App| iced::window::close_requests().map(Message::CloseRequested))
+        .window(app_icon::window_settings())
+        .subscription(|_: &App| {
+            let close = iced::window::close_requests().map(Message::CloseRequested);
+            #[cfg(target_os = "windows")]
+            let close = iced::Subscription::batch([
+                close,
+                iced::window::open_events().map(Message::WindowOpened),
+            ]);
+            close
+        })
         // With no explicit theme, Iced follows the OS appearance, including
         // changes while the window is open.
         .style(|_, theme| {
@@ -186,6 +199,8 @@ enum Outcome {
 #[derive(Clone, Debug)]
 enum Message {
     CloseRequested(iced::window::Id),
+    #[cfg(target_os = "windows")]
+    WindowOpened(iced::window::Id),
     Navigate(Page),
     ConnectionMode(Connection),
     Host(String),
@@ -273,6 +288,8 @@ struct App {
 
 impl App {
     fn new() -> Self {
+        #[cfg(target_os = "macos")]
+        app_icon::set_dock_icon();
         Self {
             page: Page::Vmu,
             mode: Connection::Automatic,
@@ -457,6 +474,8 @@ impl App {
         }
         match message {
             Message::CloseRequested(_) => unreachable!(),
+            #[cfg(target_os = "windows")]
+            Message::WindowOpened(id) => return app_icon::set_taskbar_icon(id).discard(),
             Message::Navigate(page) => {
                 self.page = page;
                 self.confirm = None;

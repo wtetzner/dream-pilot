@@ -250,6 +250,7 @@ case "$platform" in
             "$target_dir/x86_64-apple-darwin/release/dream-pilot"
         lipo "$package/dream-pilot" -verify_arch arm64 x86_64
         chmod +x "$package/dream-pilot"
+        bash tools/macos_bundle.sh "$package/DreamPilot.app" "$package/dream-pilot" "$package/disc.cdi"
         copy_rust_notice
         ;;
     linux)
@@ -262,6 +263,9 @@ case "$platform" in
             build_client x86_64-unknown-linux-gnu
         fi
         cp "$target_dir/x86_64-unknown-linux-gnu/release/dream-pilot" "$package/dream-pilot"
+        mkdir -p "$package/share/applications" "$package/share/icons/hicolor/512x512/apps"
+        cp client/assets/dream-pilot.desktop "$package/share/applications/"
+        cp client/assets/dream-pilot.png "$package/share/icons/hicolor/512x512/apps/"
         copy_rust_notice
         ;;
     windows)
@@ -279,7 +283,12 @@ esac
 case "$asset" in
     *.tar.gz)
         # Keep macOS extended attributes out of the portable archives.
-        COPYFILE_DISABLE=1 tar -czf "$work/$asset" -C "$package" dream-pilot dream-pilot.elf disc.cdi LICENSE notices
+        extra=()
+        case "$platform" in
+            macos) extra+=(DreamPilot.app) ;;
+            linux) extra+=(share) ;;
+        esac
+        COPYFILE_DISABLE=1 tar -czf "$work/$asset" -C "$package" dream-pilot dream-pilot.elf disc.cdi LICENSE notices "${extra[@]}"
         ;;
     *.zip)
         "${PYTHON:-python3}" - "$package" "$work/$asset" <<'PY'
