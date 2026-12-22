@@ -1,45 +1,169 @@
-# VMU Bridge
+# DreamPilot
 
-VMU Bridge transfers standalone games and save data between your computer and
-VMUs connected to a networked Dreamcast. It includes a Dreamcast receiver and
-a Rust command-line client.
+DreamPilot transfers standalone games and save data between your computer and
+VMUs connected to a Dreamcast. It can also browse and launch Dreamcast games
+installed on a GDEMU SD card. The client connects to the Dreamcast receiver
+over Ethernet, DreamPi, or a USB coder's cable.
 
 ## Release downloads
 
 Extract the archive for your computer. Each archive includes the client,
-`disc.cdi` for the Dreamcast, and `vmu-bridge.elf` for loaders such as dcload-ip.
+`disc.cdi` for the Dreamcast, and `dream-pilot.elf` for loaders such as dcload-ip.
 
 | Release asset | Contents |
 | --- | --- |
-| `vmu-bridge-macos-universal.tar.gz` | `vmu-bridge` for Apple Silicon and Intel Macs |
-| `vmu-bridge-linux-x86_64.tar.gz` | `vmu-bridge` for x86-64 Linux, statically linked with musl |
-| `vmu-bridge-windows-x86_64.zip` | `vmu-bridge.exe` for x86-64 Windows |
+| `dream-pilot-macos-universal.tar.gz` | `dream-pilot` for Apple Silicon and Intel Macs |
+| `dream-pilot-linux-x86_64.tar.gz` | `dream-pilot` for x86-64 Linux (glibc, X11 or Wayland) |
+| `dream-pilot-windows-x86_64.zip` | `dream-pilot.exe` for x86-64 Windows |
 
 ## Start the receiver
 
-Connect the Dreamcast Broadband Adapter and your computer to the same IPv4
-LAN. Plug your VMU into a controller.
+Plug your VMU into a controller. Start the receiver from a bootable disc,
+an optical-drive emulator such as GDEMU, or a compatible loader. The receiver
+detects the installed network hardware at startup and starts Ethernet or
+offers to dial DreamPi when it finds a modem. The rear serial port can also
+receive transfers, with or without network hardware installed.
 
 For GDEMU, copy `disc.cdi` to the next available numbered folder
-on the SD card and keep the filename `disc.cdi`. Select **VMU Bridge** in your
+on the SD card and keep the filename `disc.cdi`. Select **DreamPilot** in your
 menu or switch to that image with the GDEMU button.
 [GDEMU image layout](https://gdemu.wordpress.com/details/gdemu-details/)
 
-With dcload-ip, run `dc-tool-ip -t DREAMCAST_IP -x vmu-bridge.elf` from the
+With dcload-ip, run `dc-tool-ip -t DREAMCAST_IP -x dream-pilot.elf` from the
 extracted archive directory, using the loader's address for `DREAMCAST_IP`.
 For a source build, use the receiver paths in [Build](#build).
 
-Leave the receiver running. It shows its IPv4 address and the VMUs in slots
-A1 through D2. Wait for the address to appear before using the client.
+### Broadband Adapter or LAN Adapter
+
+Connect the adapter and your computer to the same IPv4 LAN. Leave the receiver
+running and wait for its IPv4 address and attached VMUs to appear. The client
+can discover the receiver on this LAN or connect directly with `--host`.
+
+### DreamPi
+
+1. Connect the Dreamcast modem to a running DreamPi setup with its phone
+   cable and line-voltage inducer. Put your computer on the DreamPi's LAN.
+2. Boot the receiver from `disc.cdi` or a compatible local loader. At the
+   DreamPi prompt, press **A** on the Dreamcast controller to dial.
+3. Wait for the receiver to show its IPv4 address and say it is ready. Use
+   that address with `--host` for each command. The PPP link uses direct
+   connections instead of LAN broadcast discovery.
+
+```sh
+./dream-pilot list --host DREAMCAST_IP A1
+./dream-pilot push --host DREAMCAST_IP game.vms:A1
+./dream-pilot pull --host DREAMCAST_IP downloaded.vms:A1
+```
+
+On a standard DreamPi LAN setup, use the IP the receiver displays. If
+DreamPi uses its VPN, the receiver may show a tunnel address. In that case
+use the Dreamcast LAN alias from DreamPi's log (the address in the
+`Created alias interface` message, without `/32`).
+[DreamPi LAN alias setup](https://github.com/Kazade/dreampi/blob/master/dreampi.py#L506-L517)
+
+The client needs TCP access to the receiver on port 17421. Large files can
+take several tens of seconds over the modem. If dialing fails or the line
+drops, restart the receiver to dial again.
+
+[DreamPi setup](https://github.com/Kazade/dreampi#how-to-install)
 
 Use a trusted LAN. A device that can reach the receiver's TCP port can read
-and write VMU files.
+and write VMU files. Keep the port on your local network.
 
-## Use the client
+### USB coder's cable
+
+Connect the Dreamcast end of the USB coder's cable to the rear serial port
+and plug the USB end into your computer. Boot `disc.cdi` from a disc or an
+optical-drive emulator such as GDEMU. Dcload-serial uses the same port, so
+boot from the disc image for serial transfers. The receiver and client use
+57600 baud, eight data bits, no parity, and one stop bit (8N1).
+
+The client automatically checks common FTDI and CP210x USB serial adapters.
+Pass `--serial DEVICE` to pick the port yourself or use another adapter.
+Use the port name assigned by your computer.
+
+| Platform | Example |
+| --- | --- |
+| macOS | `./dream-pilot list --serial /dev/cu.usbserial-1234 A1` |
+| Linux | `./dream-pilot list --serial /dev/ttyUSB0 A1` |
+| Windows | `.\dream-pilot.exe list --serial COM3 A1` |
+
+## Desktop client
+
+Run `dream-pilot` without arguments (or open the executable) to launch the
+Iced desktop application. The command-line interface is also available with
+the same executable.
+
+Use **VMU files** to discover a Dreamcast, select its VMU slots, upload games or
+data, and download files. Use **Dreamcast games** to browse and launch games
+while the Dreamcast is running DreamPilot.
+
+Use **Manage GDEMU** to prepare or manage a GDEMU card on your computer. Select
+the root of an existing FAT32-formatted card or an empty staging folder.
+The game list can be edited, ordered, grouped into collections, and marked
+with favorites. Import extracted GDI and CDI images, then save the card to
+install the DreamPilot menu into slot 01 and update the catalog. Existing
+menus and removed games are stored in a recovery directory on the card,
+so you can recover them or remove the backup to reclaim space. Keep
+`disc.cdi` from your release download next to the desktop executable, or
+select the template image from a source build.
+
+When saving the card, DreamPilot automatically detects Redump-style track
+layouts in both newly imported and existing GDI images and converts them for
+GDEMU. It checks the pause data before converting and reports an error if it
+cannot safely remove it. Imported source images are preserved. Existing games
+are converted one at a time, with enough free card space required for one
+replacement image. Each replacement is verified before the original is freed
+to reclaim space, preserving the game's metadata and position in the library.
+GDIs already in the conventional format need no conversion. The first save of
+a large Redump library can take a while.
+See the [GDEMU image requirements](https://gdemu.wordpress.com/details/gdemu-details/)
+and the [GDI conversion guide](https://github.com/SONIC3D/gdi-utils#manual-conversion-guide).
+
+### Native GDEMU catalog
+
+The desktop application writes `DREAMPILOT.TOML` to the SD card root and
+embeds the corresponding catalog as `CATALOG.TOM` in the menu disc image.
+Existing `VMUBRIDGE.TOML` catalogs are automatically migrated when saving the
+SD card, preserving favorites and collections and keeping the old catalog in
+the recovery backup.
+Each game is identified by its numbered GDEMU folder. Collections are
+user-defined, and a game can belong to multiple collections.
+
+```toml
+version = 1
+
+[[games]]
+slot = 2
+title = "Soulcalibur"
+favorite = true
+collections = ["Fighting", "Multiplayer"]
+```
+
+On the Dreamcast, the native menu starts in the game browser. Use
+**L** and **R** or **Start** to switch between Games, VMUs, and Connection.
+Navigate with the D-pad or analog stick. In Games, press **A** to launch,
+**X** to switch to Favorites (or back to All games when viewing Favorites),
+and **Y** to browse collections. Left and right move a page at a time.
+**B** goes back up to Collections from a collection's game list, or to
+All games from the collection picker or the Favorites shortcut. When using
+a modem, press **A** on the Connection tab to dial DreamPi.
+
+## Use the command-line client
 
 Run these examples from the directory containing the executable. On Windows,
-use `.\vmu-bridge.exe` in PowerShell. Run `./vmu-bridge --help` for the command
-list or `./vmu-bridge push --help` for a command's options.
+use `.\dream-pilot.exe` in PowerShell. Run `./dream-pilot --help` for the command
+list or `./dream-pilot push --help` for a command's options.
+
+Each command accepts `--host HOST` for a direct network connection or
+`--serial DEVICE` for a specific USB serial port. With neither option, the
+client searches the LAN and USB serial ports concurrently. It uses Ethernet if
+the same receiver answers over both. If different receivers answer, the client
+prompts you to select one. In a script, specify the host or serial port.
+
+Use `--port` to set the network port. It defaults to 17421. Network discovery
+uses UDP. Slot queries, file listings, and transfers use TCP. When calling
+Make, use `HOST` and `PORT` to set the network address and port.
 
 ### Upload a game or save
 
@@ -48,10 +172,10 @@ slot such as `:B2` to choose the VMU. With a single file and no slot, the
 client uses the sole occupied slot or prompts you to choose one.
 
 ```sh
-./vmu-bridge push game.vms
-./vmu-bridge push game.vms:B2
-./vmu-bridge push --data save.vms:A1
-./vmu-bridge push --no-replace game.vms:B2
+./dream-pilot push game.vms
+./dream-pilot push game.vms:B2
+./dream-pilot push --data save.vms:A1
+./dream-pilot push --no-replace game.vms:B2
 ```
 
 From a source checkout, you can also upload with Make.
@@ -74,16 +198,11 @@ file and leave it intact. Standalone games occupy contiguous blocks starting
 at block zero. The receiver checks the directory and FAT before writing and
 verifies each block. Wait for the transfer to finish before removing the VMU.
 
-Use `--host` or `HOST` to specify the Dreamcast address. The client discovers
-receivers on the LAN when you omit the address. Use `--port` or `PORT` to
-change the default network port of 17421. Discovery uses UDP. Slot queries,
-file listings, and transfers use TCP.
-
 ### Transfer a batch
 
 ```sh
-./vmu-bridge push foo.vms bar.vms baz.vms:C2
-./vmu-bridge pull first.vms:A1 second.vms:B2
+./dream-pilot push foo.vms bar.vms baz.vms:C2
+./dream-pilot pull first.vms:A1 second.vms:B2
 ```
 
 Pass several paths to `push` or `pull` to transfer them in argument order.
@@ -95,21 +214,69 @@ The client reports collisions and continues with the remaining slots.
 ### List and download files
 
 ```sh
-./vmu-bridge list A1
-./vmu-bridge pull downloaded.vms:A1
-./vmu-bridge pull --name 'USER SAVE' backup.vms:A1
+./dream-pilot list A1
+./dream-pilot pull downloaded.vms:A1
+./dream-pilot pull --name 'USER SAVE' backup.vms:A1
 ```
 
 `list` shows on-card filenames, file types, and block counts. `pull`
 downloads the installed game by default. Use `--name` for a specific game
 or save. For a raw name that cannot be typed as text, use the `--name-hex`
-value shown by `list`. Slot selection and host options work the same way
-as for uploads.
+value shown by `list`. Slot and connection options work the same way as
+for uploads.
 
 The receiver follows the file's FAT chain and returns every block in
 file order. The client checks the length and CRC and saves the complete
 VMS. Omit the destination path to save using the on-card filename with
 a `.vms` extension. Existing local files are protected from overwrites.
+
+### Browse and launch GDEMU games
+
+Boot DreamPilot from its disc image on the GDEMU. If you use openMenu or
+GDmenu with a card-manager-generated game catalog in slot 01, DreamPilot
+will load that catalog automatically.
+
+```sh
+./dream-pilot games list
+./dream-pilot games launch 02
+./dream-pilot games launch "Soulcalibur"
+./dream-pilot games list --host DREAMCAST_IP
+```
+
+The modern menu uses its own TOML catalog, with compatibility for older
+openMenu and GDmenu catalogs. The list shows numbered SD card folders and game titles. Titles are matched
+case-insensitively. If several games have the same title, specify the
+numbered folder instead. You can launch by folder number even without
+a catalog.
+
+On the Dreamcast controller, use **L**, **R**, or **Start** to switch
+tabs. In Games, move through the list with the D-pad or analog stick.
+Press **A** to launch, **X** for the Favorites shortcut, **Y** for collections,
+and **B** to go back within the game browser.
+The VMUs tab shows the attached memory cards and the Connection tab
+shows the receiver's network and serial status.
+
+While preparing a selected disc, DreamPilot displays a progress dialog with
+an animated spinner. If drive initialization fails, the status at the bottom
+of the screen includes the drive operation's result codes. Check whether the
+same image works in another GDEMU menu if the failure persists.
+
+To install DreamPilot as the default menu in slot 01, build a disc image
+containing the catalog generated for your SD card:
+
+```sh
+make disc GDEMU_CATALOG=/path/to/DREAMPILOT.TOML
+# Existing OPENMENU.INI and LIST.INI formats are also supported.
+```
+
+Rebuild with an updated catalog whenever you change the SD card's game
+layout. Set GDEMU's `reset_goto=1` option in `GDEMU.INI` to select slot 01
+after a reset.
+
+The launcher uses the retail BIOS's disc boot path when supported. A manual
+loader is available for other BIOSes and handles standard GD-ROM games and
+MIL-CD images. Windows CE requires the BIOS path. Optional VGA, region-free
+and in-game reset patches are currently unsupported.
 
 ## Build
 
@@ -120,7 +287,7 @@ make -j8
 ```
 
 The first build needs internet access, GNU Make, Bash, Git, curl, a host C/C++
-toolchain, and Rust 1.85 or later with Cargo. The build initializes the pinned
+toolchain, and Rust 1.88 or later with Cargo. The build initializes the pinned
 KallistiOS submodule, builds the SH-4 and ARM toolchains, and uses pinned
 mkdcdisc and libisofs sources to package the receiver. Later builds reuse the
 toolchains, SDK, and disc tools under `build/`. Cargo fetches the client's
@@ -128,24 +295,33 @@ dependencies on the first build. [KallistiOS toolchain prerequisites](kos/utils/
 
 | Output | Use |
 | --- | --- |
-| `vmu-bridge` (`vmu-bridge.exe` on Windows) | Host command-line client in the repository root |
+| `dream-pilot` (`dream-pilot.exe` on Windows) | Host command-line client in the repository root |
 | `build/gdemu/disc.cdi` | Self-boot disc image |
-| `build/vmu-bridge.elf` | Receiver for loaders such as dcload-ip |
-| `build/vmu-bridge.bin` | Unscrambled raw receiver binary |
+| `build/dream-pilot.elf` | Receiver for loaders such as dcload-ip |
+| `build/dream-pilot.bin` | Unscrambled raw receiver binary |
 | `build/1ST_READ.BIN` | Scrambled binary for MIL-CD packaging |
 
 Use `make client` for the host client alone or `make disc` for the receiver and
-disc image.
+disc image. The desktop client also needs the receiver disc template when
+preparing an SD card.
+
+On Linux, run the desktop client in an X11 or Wayland session with the
+appropriate desktop portal installed for native file dialogs.
 
 ## Test
 
 ```sh
 make check
+make check-receiver-ui
+make check-gdrom-command
 ```
 
 The host tests cover discovery, slot selection, argument parsing, request and
-response handling, and whole-file download validation. They run without a Dreamcast or
-VMU connected.
+response handling, whole-file download validation, and GDEMU catalog parsing
+and launch commands. The receiver UI tests cover controller navigation,
+filters, scrolling, and launch suppression during active transfers. The
+GD-ROM command tests cover drive responses and recovery from timeouts.
+All of these run without a Dreamcast or VMU connected.
 
 ## Build release assets
 
@@ -162,9 +338,10 @@ CI builds the receiver on Linux and shares it with the client build jobs.
 Client packages require the corresponding Rust target and the `rust-docs`
 component for the library notices. The release script includes notices from
 the locked Cargo dependencies. macOS requires both Apple Rust targets
-and `lipo`. The Linux package uses `x86_64-unknown-linux-musl` and defaults
-to Rust's bundled linker on macOS. The Windows client uses
-`x86_64-pc-windows-msvc`. On macOS, it builds with `cross` and the local
+and `lipo`. The Linux package uses `x86_64-unknown-linux-gnu` (glibc) for desktop windowing.
+On macOS it uses `cross` and Docker unless a Linux cross-linker is configured.
+The Windows client uses `x86_64-pc-windows-msvc`. On macOS, it builds with
+`cross` and the local
 `ghcr.io/cross-rs/x86_64-pc-windows-msvc-cross:local` image, which provides
 the MSVC linker and Windows SDK. Set
 `CROSS_TARGET_X86_64_PC_WINDOWS_MSVC_IMAGE` to use an existing image with
@@ -176,7 +353,9 @@ packaging uses Python 3.
 
 ## License
 
-Copyright 2026 Walter Tetzner. VMU Bridge is licensed under the
+Copyright 2026 Walter Tetzner. DreamPilot is licensed under the
 [Apache License, Version 2.0](LICENSE).
 
 See the [KallistiOS license information](kos/doc/LICENSE.md) for the SDK.
+The Dreamcast UI embeds a Fira Sans bitmap font under the
+[SIL Open Font License](receiver_font.LICENSE).

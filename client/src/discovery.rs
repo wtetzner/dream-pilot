@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::hash::{BuildHasher, RandomState};
 use std::io;
 use std::net::{Ipv4Addr, SocketAddr, UdpSocket};
@@ -6,8 +6,14 @@ use std::time::{Duration, Instant};
 
 const REPLY_WINDOW: Duration = Duration::from_millis(600);
 const PACKET_SIZE: usize = 16;
+const ID_REPLY_SIZE: usize = PACKET_SIZE + 8;
 
-pub(super) fn discover(port: u16) -> Result<Vec<Ipv4Addr>, String> {
+pub(super) struct Receiver {
+    pub address: Ipv4Addr,
+    pub id: Option<[u8; 8]>,
+}
+
+pub(super) fn discover(port: u16) -> Result<Vec<Receiver>, String> {
     let socket = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0))
         .map_err(|error| format!("opening the discovery socket: {error}"))?;
     socket
@@ -16,22 +22,20 @@ pub(super) fn discover(port: u16) -> Result<Vec<Ipv4Addr>, String> {
 
     // The receiver echoes this nonce so stale replies are ignored.
     let nonce = RandomState::new().hash_one(0u8).to_be_bytes();
-    let mut query = [0; PACKET_SIZE];
-    query[..8].copy_from_slice(b"VMU2FIND");
-    query[8..].copy_from_slice(&nonce);
-    let mut expected_reply = query;
-    expected_reply[..8].copy_from_slice(b"VMU2HERE");
+    let queries = [packet(b"VMU3FIND", &nonce), packet(b"VMU2FIND", &nonce)];
 
     let destinations = broadcast_addresses();
-    let mut receivers = BTreeSet::new();
-    // Repeat the query once and collect replies in both windows.
+    let mut receivers = BTreeMap::new();
+    // Query both protocol versions so older receivers still show up.
     for _ in 0..2 {
         let mut sent = false;
         let mut send_error = None;
         for &address in &destinations {
-            match socket.send_to(&query, (address, port)) {
-                Ok(_) => sent = true,
-                Err(error) => send_error = Some(error),
+            for query in &queries {
+                match socket.send_to(query, (address, port)) {
+                    Ok(_) => sent = true,
+                    Err(error) => send_error = Some(error),
+                }
             }
         }
         if !sent {
@@ -53,13 +57,11 @@ pub(super) fn discover(port: u16) -> Result<Vec<Ipv4Addr>, String> {
                 .set_read_timeout(Some(remaining))
                 .map_err(|error| format!("setting the discovery timeout: {error}"))?;
             // Include one extra byte to detect oversized datagrams.
-            let mut packet = [0; PACKET_SIZE + 1];
+            let mut packet = [0; ID_REPLY_SIZE + 1];
             match socket.recv_from(&mut packet) {
                 Ok((size, source)) => {
-                    if let Some(address) =
-                        reply_address(&packet[..size], &expected_reply, source, port)
-                    {
-                        receivers.insert(address);
+                    if let Some(receiver) = parse_reply(&packet[..size], &nonce, source, port) {
+                        record_reply(&mut receivers, receiver);
                     }
                 }
                 Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
@@ -75,18 +77,43 @@ pub(super) fn discover(port: u16) -> Result<Vec<Ipv4Addr>, String> {
             }
         }
     }
-    Ok(receivers.into_iter().collect())
+    Ok(receivers
+        .into_iter()
+        .map(|(address, id)| Receiver { address, id })
+        .collect())
 }
 
-fn reply_address(
-    packet: &[u8],
-    expected: &[u8; PACKET_SIZE],
-    source: SocketAddr,
-    port: u16,
-) -> Option<Ipv4Addr> {
-    match source {
-        SocketAddr::V4(source) if source.port() == port && packet == expected => Some(*source.ip()),
-        _ => None,
+fn packet(tag: &[u8; 8], nonce: &[u8; 8]) -> [u8; PACKET_SIZE] {
+    let mut packet = [0; PACKET_SIZE];
+    packet[..8].copy_from_slice(tag);
+    packet[8..].copy_from_slice(nonce);
+    packet
+}
+
+fn parse_reply(bytes: &[u8], nonce: &[u8; 8], source: SocketAddr, port: u16) -> Option<Receiver> {
+    let SocketAddr::V4(source) = source else {
+        return None;
+    };
+    if source.port() != port {
+        return None;
+    }
+    let id = match bytes.len() {
+        PACKET_SIZE if bytes == packet(b"VMU2HERE", nonce) => None,
+        ID_REPLY_SIZE if bytes[..PACKET_SIZE] == packet(b"VMU3HERE", nonce) => {
+            Some(bytes[PACKET_SIZE..].try_into().unwrap())
+        }
+        _ => return None,
+    };
+    Some(Receiver {
+        address: *source.ip(),
+        id,
+    })
+}
+
+fn record_reply(receivers: &mut BTreeMap<Ipv4Addr, Option<[u8; 8]>>, reply: Receiver) {
+    let id = receivers.entry(reply.address).or_default();
+    if reply.id.is_some() {
+        *id = reply.id;
     }
 }
 
@@ -150,22 +177,33 @@ mod tests {
 
     #[test]
     fn only_accepts_matching_discovery_replies() {
-        let expected = b"VMU2HERE12345678";
+        let nonce = b"12345678";
         let address = Ipv4Addr::new(192, 0, 2, 42);
         let port = 17421;
         let source = (address, port).into();
-        assert_eq!(
-            reply_address(expected, expected, source, port),
-            Some(address)
-        );
+        let legacy = b"VMU2HERE12345678";
+        let reply = parse_reply(legacy, nonce, source, port).unwrap();
+        assert_eq!(reply.address, address);
+        assert_eq!(reply.id, None);
+        let identified = parse_reply(b"VMU3HERE12345678bootid12", nonce, source, port).unwrap();
+        assert_eq!(identified.id, Some(*b"bootid12"));
+        assert_eq!(identified.address, address);
         for invalid in [
             &b"VMU2HERE1234567"[..],
             b"VMU2HERE123456789",
             b"VMU2FIND12345678",
             b"VMU2HERE12345679",
+            b"VMU3HERE12345678",
+            b"VMU3HERE12345678bootid123",
+            b"VMU3HERE12345679bootid12",
         ] {
-            assert_eq!(reply_address(invalid, expected, source, port), None);
+            assert!(parse_reply(invalid, nonce, source, port).is_none());
         }
-        assert_eq!(reply_address(expected, expected, source, port + 1), None);
+        assert!(parse_reply(legacy, nonce, source, port + 1).is_none());
+
+        let mut receivers = BTreeMap::new();
+        record_reply(&mut receivers, identified);
+        record_reply(&mut receivers, reply);
+        assert_eq!(receivers[&address], Some(*b"bootid12"));
     }
 }

@@ -70,15 +70,37 @@ if [[ ! -x "$mkdcdisc/mkdcdisc" ]]; then
 fi
 
 scratch=$(mktemp -d "$TMPDIR/disc.XXXXXX")
-trap 'rm -f "$scratch/PAD.BIN" "$scratch/disc.cdi"; rmdir "$scratch"' EXIT
+trap 'rm -f "$scratch/PAD.BIN" "$scratch/FONTLIC.TXT" "$scratch/disc.cdi" "$scratch/OPENMENU.INI" "$scratch/LIST.INI" "$scratch/CATALOG.TOM"; rmdir "$scratch"' EXIT
+
+cp "$root/receiver_font.LICENSE" "$scratch/FONTLIC.TXT"
+disc_files=(-f PAD.BIN -f FONTLIC.TXT)
+if [[ -n ${GDEMU_CATALOG:-} ]]; then
+    catalog_name=$(basename -- "$GDEMU_CATALOG" | tr '[:lower:]' '[:upper:]')
+    case "$catalog_name" in
+        OPENMENU.INI|LIST.INI) ;;
+        DREAMPILOT.TOML|VMUBRIDGE.TOML|CATALOG.TOM) catalog_name=CATALOG.TOM ;;
+        *) echo 'GDEMU_CATALOG must name DREAMPILOT.TOML, VMUBRIDGE.TOML, OPENMENU.INI or LIST.INI.' >&2; exit 1 ;;
+    esac
+    cp -- "$GDEMU_CATALOG" "$scratch/$catalog_name"
+    disc_files+=(-f "$catalog_name")
+else
+    # Reserve enough sectors for a catalog authored by the desktop client.
+    # Keep this marker and size in sync with client/src/menu_image.rs.
+    printf '# DreamPilot empty template\nversion = 1\n' > "$scratch/CATALOG.TOM"
+    marker_size=$(wc -c < "$scratch/CATALOG.TOM")
+    # Append a precise number of bytes without a platform-specific truncate.
+    padding=$((4194304 - marker_size))
+    head -c "$padding" /dev/zero | tr '\000' ' ' >> "$scratch/CATALOG.TOM"
+    disc_files+=(-f CATALOG.TOM)
+fi
 
 # Keep a small stand-alone image with a data track of at least four seconds.
 dd if=/dev/zero of="$scratch/PAD.BIN" bs=2048 count=300 2>/dev/null
 (
     cd "$scratch"
     # This mkdcdisc revision leaves the template IP.BIN checksum in place.
-    "$mkdcdisc/mkdcdisc" -e "$build/vmu-bridge.elf" -n "VMU Bridge" \
-        -a "VMU Bridge" -s T0000 -f PAD.BIN -m -N -o disc.cdi
+    "$mkdcdisc/mkdcdisc" -e "$build/dream-pilot.elf" -n "DreamPilot" \
+        -a "DreamPilot" -s T0000 "${disc_files[@]}" -m -N -o disc.cdi
 )
 test -s "$scratch/disc.cdi"
 mv "$scratch/disc.cdi" "$image/disc.cdi"

@@ -1,13 +1,18 @@
 [package]
-name = "vmu-bridge"
+name = "dream-pilot"
 version = "0.1.0"
 edition = "2021"
-rust-version = "1.85"
+rust-version = "1.88"
 license = "Apache-2.0"
 publish = false
 
 [dependencies]
 clap = { version = "4.6.10", features = ["derive"] }
+serialport = { version = "4.10.1", default-features = false }
+iced = { version = "0.14.0", default-features = false, features = ["tiny-skia", "thread-pool", "x11", "wayland", "advanced-shaping", "linux-theme-detection"] }
+rfd = { version = "0.17.2", default-features = false, features = ["xdg-portal"] }
+serde = { version = "1.0", features = ["derive"] }
+toml = "0.8.23"
 
 [package.metadata.cross.target.x86_64-pc-windows-msvc]
 image = "ghcr.io/cross-rs/x86_64-pc-windows-msvc-cross:local"

@@ -1,10 +1,7 @@
-use crate::{
-    crc32, name_byte, read_reply, Slot, BLOCK_SIZE, CONNECT_TIMEOUT, MAX_FILE_SIZE,
-    TRANSFER_TIMEOUT,
-};
+use crate::connection::Link;
+use crate::{crc32, name_byte, read_reply, Slot, BLOCK_SIZE, CONNECT_TIMEOUT, MAX_FILE_SIZE};
 use std::fs::{self, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
-use std::net::{Shutdown, TcpStream};
 use std::path::{Path, PathBuf};
 
 pub(super) const NAME_SIZE: usize = 12;
@@ -67,7 +64,7 @@ fn list_name(name: &Filename) -> String {
     format!("--name-hex {hex}")
 }
 
-fn default_output(name: &Filename) -> PathBuf {
+pub(super) fn default_output(name: &Filename) -> PathBuf {
     let safe: String = name_bytes(name)
         .iter()
         .map(|&byte| {
@@ -112,17 +109,19 @@ fn read_request(slot: Slot, name: Option<Filename>) -> [u8; 8 + NAME_SIZE] {
     bytes
 }
 
-fn send_request(mut connection: TcpStream, request: &[u8]) -> Result<BufReader<TcpStream>, String> {
+pub(super) fn send_request(
+    mut connection: Link,
+    request: &[u8],
+) -> Result<BufReader<Link>, String> {
     connection
-        .set_read_timeout(Some(TRANSFER_TIMEOUT))
-        .and_then(|()| connection.set_write_timeout(Some(CONNECT_TIMEOUT)))
+        .configure(CONNECT_TIMEOUT)
         .and_then(|()| connection.write_all(request))
-        .and_then(|()| connection.shutdown(Shutdown::Write))
-        .map_err(|error| format!("requesting VMU file data: {error}"))?;
+        .and_then(|()| connection.finish_request())
+        .map_err(|error| format!("sending request: {error}"))?;
     Ok(BufReader::new(connection))
 }
 
-fn read_payload(
+pub(super) fn read_payload(
     mut input: impl BufRead,
     maximum: usize,
     has_name: bool,
@@ -132,17 +131,17 @@ fn read_payload(
     let mut required = || {
         fields
             .next()
-            .ok_or("Dreamcast returned an incomplete file response")
+            .ok_or("Dreamcast returned an incomplete data response")
     };
     let length = required()?;
     let length = length
         .parse::<usize>()
         .ok()
         .filter(|n| *n <= maximum && length.bytes().all(|byte| byte.is_ascii_digit()))
-        .ok_or("Dreamcast returned an invalid file length")?;
+        .ok_or("Dreamcast returned an invalid data length")?;
     let checksum = required()?;
     if checksum.len() != 8 || !checksum.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-        return Err("Dreamcast returned an invalid file checksum".into());
+        return Err("Dreamcast returned an invalid data checksum".into());
     }
     let checksum = u32::from_str_radix(checksum, 16).map_err(|error| error.to_string())?;
     let name = if has_name {
@@ -151,23 +150,23 @@ fn read_payload(
         None
     };
     if fields.next().is_some() {
-        return Err("Dreamcast returned unexpected fields in the file response".into());
+        return Err("Dreamcast returned unexpected fields in the data response".into());
     }
 
     let mut payload = vec![0; length];
     input
         .read_exact(&mut payload)
-        .map_err(|error| format!("reading VMU file data: {error}"))?;
+        .map_err(|error| format!("reading response data: {error}"))?;
     let mut trailing = [0];
     if input
         .read(&mut trailing)
-        .map_err(|error| format!("checking VMU response length: {error}"))?
+        .map_err(|error| format!("checking response length: {error}"))?
         != 0
     {
         return Err("Dreamcast returned more bytes than the announced length".into());
     }
     if crc32(&payload) != checksum {
-        return Err("VMU file checksum did not match".into());
+        return Err("response checksum did not match".into());
     }
     Ok((payload, name))
 }
@@ -187,7 +186,7 @@ fn save_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
 }
 
 pub(super) fn read(
-    connection: TcpStream,
+    connection: Link,
     slot: Slot,
     name: Option<Filename>,
     output: Option<&Path>,
@@ -205,12 +204,21 @@ pub(super) fn read(
     Ok(destination)
 }
 
-fn write_list(payload: &[u8], mut output: impl Write) -> Result<(), String> {
-    if payload.len() % ENTRY_SIZE != 0 {
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct DesktopFile {
+    pub name: Filename,
+    pub title: String,
+    pub kind: String,
+    pub blocks: u16,
+}
+
+fn parse_list(payload: &[u8]) -> Result<Vec<DesktopFile>, String> {
+    let (entries, trailing) = payload.as_chunks::<ENTRY_SIZE>();
+    if !trailing.is_empty() {
         return Err("Dreamcast returned an incomplete VMU directory entry".into());
     }
-
-    for entry in payload.chunks_exact(ENTRY_SIZE) {
+    let mut files = Vec::new();
+    for entry in entries {
         let kind = match entry[0] {
             0xcc => "GAME",
             0x33 => "DATA",
@@ -220,17 +228,37 @@ fn write_list(payload: &[u8], mut output: impl Write) -> Result<(), String> {
         if !(1..=254).contains(&blocks) {
             return Err("Dreamcast returned an invalid VMU file size".into());
         }
-        let name = list_name(entry[1..1 + NAME_SIZE].try_into().unwrap());
-        writeln!(output, "{kind}\t{blocks}\t{name}")
+        let name = entry[1..1 + NAME_SIZE].try_into().unwrap();
+        files.push(DesktopFile {
+            title: list_name(&name),
+            name,
+            kind: kind.into(),
+            blocks,
+        });
+    }
+    Ok(files)
+}
+
+fn write_list(payload: &[u8], mut output: impl Write) -> Result<(), String> {
+    for file in parse_list(payload)? {
+        writeln!(output, "{}\t{}\t{}", file.kind, file.blocks, file.title)
             .map_err(|error| format!("writing directory listing: {error}"))?;
     }
     Ok(())
 }
 
-pub(super) fn list(connection: TcpStream, slot: Slot, output: impl Write) -> Result<(), String> {
+fn list_payload(connection: Link, slot: Slot) -> Result<Vec<u8>, String> {
     let input = send_request(connection, &request(b"VMUL", slot))?;
     let (payload, _) = read_payload(input, MAX_LIST_SIZE, false)?;
-    write_list(&payload, output)
+    Ok(payload)
+}
+
+pub(super) fn list_entries(connection: Link, slot: Slot) -> Result<Vec<DesktopFile>, String> {
+    parse_list(&list_payload(connection, slot)?)
+}
+
+pub(super) fn list(connection: Link, slot: Slot, output: impl Write) -> Result<(), String> {
+    write_list(&list_payload(connection, slot)?, output)
 }
 
 #[cfg(test)]
@@ -277,7 +305,7 @@ mod tests {
             .contains("length"));
         assert!(read_payload(&reply[..reply.len() - 1], MAX_FILE_SIZE, true)
             .unwrap_err()
-            .contains("reading VMU file data"));
+            .contains("reading response data"));
         *reply.last_mut().unwrap() ^= 1;
         assert!(read_payload(reply.as_slice(), MAX_FILE_SIZE, true)
             .unwrap_err()
@@ -317,7 +345,7 @@ mod tests {
     #[test]
     fn refusing_an_existing_file_preserves_its_bytes() {
         let directory =
-            std::env::temp_dir().join(format!("vmu-bridge-download-test-{}", std::process::id()));
+            std::env::temp_dir().join(format!("dream-pilot-download-test-{}", std::process::id()));
         fs::create_dir(&directory).unwrap();
         let path = directory.join("GAME.vms");
         save_file(&path, b"original").unwrap();

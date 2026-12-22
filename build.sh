@@ -76,10 +76,15 @@ if [[ ! -f "$KOS_BASE/.kernel-built" ||
     "$make_command" -C "$KOS_BASE/kernel"
     touch "$KOS_BASE/.kernel-built"
 fi
-for unit in transfer vmu_target; do
+
+mkdir -p "$KOS_BASE/addons/lib/$KOS_ARCH"
+"$make_command" -C "$KOS_BASE/addons/libppp"
+
+for unit in transfer vmu_target gdemu gdrom_command disc_boot receiver_ui receiver_ui_render receiver_font; do
     kos-cc -std=gnu17 -Wextra -Werror -c "$root/$unit.c" -o "$build/$unit.o"
 done
-kos-cc -o "$build/vmu-bridge.elf" "$build/transfer.o" "$build/vmu_target.o"
-kos-objcopy -O binary "$build/vmu-bridge.elf" "$build/vmu-bridge.bin"
-"$KOS_BASE/utils/scramble/scramble" "$build/vmu-bridge.bin" "$build/1ST_READ.BIN"
-printf 'Built %s\n' "$build/vmu-bridge.elf"
+kos-cc -o "$build/dream-pilot.elf" "$build/transfer.o" "$build/vmu_target.o" "$build/gdemu.o" "$build/gdrom_command.o" "$build/disc_boot.o" \
+    "$build/receiver_ui.o" "$build/receiver_ui_render.o" "$build/receiver_font.o" -lppp
+kos-objcopy -O binary "$build/dream-pilot.elf" "$build/dream-pilot.bin"
+"$KOS_BASE/utils/scramble/scramble" "$build/dream-pilot.bin" "$build/1ST_READ.BIN"
+printf 'Built %s\n' "$build/dream-pilot.elf"

@@ -1,14 +1,15 @@
 CARGO ?= cargo
+HOST_CC ?= cc
 BUILD := build
 CARGO_TARGET := $(BUILD)/cargo
 
 ifeq ($(OS),Windows_NT)
-CLIENT := vmu-bridge.exe
+CLIENT := dream-pilot.exe
 else
-CLIENT := vmu-bridge
+CLIENT := dream-pilot
 endif
 
-.PHONY: all disc receiver toolchain client push check
+.PHONY: all disc receiver toolchain client push check check-receiver-ui check-gdrom-command
 
 all: disc client
 
@@ -25,7 +26,7 @@ client:
 	"$(CARGO)" build --manifest-path client/Cargo.toml --target-dir "$(CARGO_TARGET)" --locked --release
 	cp "$(CARGO_TARGET)/release/$(CLIENT)" "$(CLIENT)"
 
-export HOST SLOT VMS NAME PORT REPLACE DATA
+export HOST SLOT VMS NAME PORT REPLACE DATA GDEMU_CATALOG
 
 push: client
 	@set -- push; \
@@ -50,3 +51,13 @@ push: client
 
 check:
 	"$(CARGO)" test --manifest-path client/Cargo.toml --target-dir "$(CARGO_TARGET)" --locked
+
+check-receiver-ui:
+	mkdir -p "$(BUILD)"
+	"$(HOST_CC)" -std=c11 -Wall -Wextra -Werror -I. receiver_ui.c tests/receiver_ui.c -o "$(BUILD)/receiver-ui-test"
+	"$(BUILD)/receiver-ui-test"
+
+check-gdrom-command:
+	mkdir -p "$(BUILD)"
+	"$(HOST_CC)" -std=c11 -Wall -Wextra -Werror -I. -Itests/gdrom-stubs gdrom_command.c tests/gdrom_command.c -o "$(BUILD)/gdrom-command-test"
+	"$(BUILD)/gdrom-command-test"

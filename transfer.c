@@ -1,30 +1,50 @@
 #include <kos/dbgio.h>
 #include <kos/init.h>
+#include <kos/irq.h>
 #include <kos/mutex.h>
 #include <kos/net.h>
 #include <kos/thread.h>
 #include <kos/timer.h>
-#include <dc/biosfont.h>
+#include <dc/fs_dcload.h>
+#include <dc/maple.h>
+#include <dc/maple/controller.h>
+#include <dc/modem/modem.h>
+#include <dc/scif.h>
+#include <dc/syscalls.h>
 #include <dc/video.h>
+#include <ppp/ppp.h>
 #include <arpa/inet.h>
 #include <errno.h>
 #include <netinet/in.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <time.h>
 #include <unistd.h>
 
 #include "vmu_target.h"
+#include "gdemu.h"
+#include "disc_boot.h"
+#include "receiver_ui.h"
 
-KOS_INIT_FLAGS(INIT_DEFAULT | INIT_NET);
+KOS_INIT_FLAGS(INIT_DEFAULT | INIT_NET | INIT_QUIET);
 
 enum {
     SERVER_PORT = 17421,
     PROTOCOL_VERSION = 2,
     DISCOVERY_TAG_SIZE = 8,
     DISCOVERY_SIZE = DISCOVERY_TAG_SIZE + 8,
+    RECEIVER_ID_SIZE = 8,
+    DISCOVERY_REPLY_SIZE = DISCOVERY_SIZE + RECEIVER_ID_SIZE,
+    SERIAL_BAUD = 57600,
+    SERIAL_FRAME_SIZE = 512,
+    SERIAL_FINAL = 0x8000,
+    SERIAL_ACK = 0x06,
+    SERIAL_FRAME_MS = 2000,
+    SERIAL_TRANSFER_MS = 120000,
     REQUEST_TAG_SIZE = 4,
     FILE_PROTOCOL_VERSION = 1,
     LIST_REQUEST_SIZE = 8,
@@ -35,11 +55,8 @@ enum {
     BLOCK_SIZE = 512,
     MAX_GAME_SIZE = 128 * BLOCK_SIZE,
     TRANSFER_MS = 15000,
+    MODEM_TRANSFER_MS = 120000,
     REPLY_MS = 2000,
-    SCREEN_WIDTH = 640,
-    LINE_CHARS = 46,
-    STATUS_FIRST_ROW = 9,
-    SCREEN_ROWS = 12,
 };
 
 struct request {
@@ -57,8 +74,37 @@ struct slot_view {
 
 static mutex_t io_lock = MUTEX_INITIALIZER;
 static mutex_t status_lock = MUTEX_INITIALIZER;
+static mutex_t request_lock = MUTEX_INITIALIZER;
+static unsigned active_requests;
+static unsigned launch_slot;
+static bool launch_pending;
 static char last_status[128] = "Starting receiver";
-static uint8_t image[TARGET_FILE_MAX];
+static uint8_t receiver_id[RECEIVER_ID_SIZE];
+
+struct serial_stream {
+    uint8_t frame[SERIAL_FRAME_SIZE + 6];
+    size_t offset, remaining;
+    size_t handshake_prefix;
+    bool failed;
+};
+
+struct connection {
+    int fd;
+    struct serial_stream *serial;
+    uint8_t *image;
+    unsigned transfer_ms;
+};
+
+static void init_receiver_id(void) {
+    const netif_t *ethernet = LIST_FIRST(net_get_if_list());
+    uint64_t id = syscall_sysinfo_id() ^ (uint64_t)time(NULL) ^ timer_ns_gettime64();
+    if(ethernet) {
+        for(size_t i = 0; i < sizeof(ethernet->mac_addr); ++i)
+            id ^= (uint64_t)ethernet->mac_addr[i] << (8 * i);
+    }
+    for(size_t i = 0; i < sizeof(receiver_id); ++i)
+        receiver_id[i] = (uint8_t)(id >> (8 * (sizeof(receiver_id) - 1 - i)));
+}
 
 static void set_status(const char *message) {
     mutex_lock(&status_lock);
@@ -125,7 +171,7 @@ static bool would_block(void) {
     return errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR;
 }
 
-static bool receive_exact(int fd, void *dest, size_t remaining, uint64_t deadline) {
+static bool tcp_receive_exact(int fd, void *dest, size_t remaining, uint64_t deadline) {
     uint8_t *next = dest;
     while(remaining && timer_ms_gettime64() < deadline) {
         ssize_t count = recv(fd, next, remaining, MSG_DONTWAIT);
@@ -141,7 +187,7 @@ static bool receive_exact(int fd, void *dest, size_t remaining, uint64_t deadlin
     return remaining == 0;
 }
 
-static bool send_exact(int fd, const void *source, size_t remaining, uint64_t deadline) {
+static bool tcp_send_exact(int fd, const void *source, size_t remaining, uint64_t deadline) {
     const uint8_t *next = source;
     while(remaining && timer_ms_gettime64() < deadline) {
         ssize_t count = send(fd, next, remaining, MSG_DONTWAIT);
@@ -157,33 +203,152 @@ static bool send_exact(int fd, const void *source, size_t remaining, uint64_t de
     return remaining == 0;
 }
 
-static void reply(int fd, bool ok, const char *message) {
+/* scif_read consumes the same ring buffer that the receive IRQ fills. */
+static int serial_read_byte(void) {
+    irq_mask_t mask = irq_disable();
+    int byte = scif_read();
+    irq_restore(mask);
+    return byte;
+}
+
+static bool serial_receive_raw(uint8_t *bytes, size_t size, uint64_t deadline) {
+    while(size && timer_ms_gettime64() < deadline) {
+        int byte = serial_read_byte();
+        if(byte >= 0) {
+            *bytes++ = (uint8_t)byte;
+            --size;
+        }
+        else if(would_block())
+            thd_sleep(1);
+        else
+            return false;
+    }
+    return size == 0;
+}
+
+static bool serial_send_raw(const uint8_t *bytes, size_t size) {
+    return scif_write_buffer(bytes, (int)size, 0) == (int)size;
+}
+
+static uint64_t serial_frame_deadline(uint64_t deadline) {
+    uint64_t frame_deadline = timer_ms_gettime64() + SERIAL_FRAME_MS;
+    return frame_deadline < deadline ? frame_deadline : deadline;
+}
+
+/* The sender waits for an ACK before sending more, so one frame fits in the
+   KOS SCIF receive ring without requiring RTS/CTS. */
+static bool serial_receive_frame(struct serial_stream *serial, uint64_t deadline) {
+    uint8_t *frame = serial->frame;
+    deadline = serial_frame_deadline(deadline);
+    if(!serial_receive_raw(frame, 2, deadline))
+        return false;
+    size_t length = (size_t)frame[0] << 8 | frame[1];
+    if(!length || length > SERIAL_FRAME_SIZE) {
+        /* A new handshake can arrive after the host abandons a request. */
+        if(frame[0] == 'V' && frame[1] == 'M')
+            serial->handshake_prefix = 2;
+        return false;
+    }
+    if(!serial_receive_raw(frame + 2, length + 4, deadline) ||
+       crc32(frame, length + 2) != read_be32(frame + length + 2))
+        return false;
+    const uint8_t ack = SERIAL_ACK;
+    if(!serial_send_raw(&ack, 1))
+        return false;
+    serial->offset = 2;
+    serial->remaining = length;
+    return true;
+}
+
+static bool receive_exact(struct connection *connection, void *dest, size_t remaining,
+                          uint64_t deadline) {
+    struct serial_stream *serial = connection->serial;
+    if(!serial)
+        return tcp_receive_exact(connection->fd, dest, remaining, deadline);
+    uint8_t *next = dest;
+    while(remaining) {
+        if(!serial->remaining && !serial_receive_frame(serial, deadline)) {
+            serial->failed = true;
+            return false;
+        }
+        size_t count = remaining < serial->remaining ? remaining : serial->remaining;
+        memcpy(next, serial->frame + serial->offset, count);
+        serial->offset += count;
+        serial->remaining -= count;
+        remaining -= count;
+        next += count;
+    }
+    return true;
+}
+
+static bool send_exact(struct connection *connection, const void *source, size_t remaining,
+                       uint64_t deadline, bool final) {
+    struct serial_stream *serial = connection->serial;
+    if(!serial)
+        return tcp_send_exact(connection->fd, source, remaining, deadline);
+
+    /* Reject extra request bytes in the final frame before writing a reply. */
+    if(serial->failed || serial->remaining)
+        return false;
+    const uint8_t *next = source;
+    uint8_t *frame = serial->frame;
+    while(remaining && timer_ms_gettime64() < deadline) {
+        size_t count = remaining < SERIAL_FRAME_SIZE ? remaining : SERIAL_FRAME_SIZE;
+        unsigned header = (unsigned)count | (final && count == remaining ? SERIAL_FINAL : 0);
+        frame[0] = (uint8_t)(header >> 8);
+        frame[1] = (uint8_t)header;
+        memcpy(frame + 2, next, count);
+        uint32_t crc = crc32(frame, count + 2);
+        for(size_t i = 0; i < 4; ++i)
+            frame[2 + count + i] = (uint8_t)(crc >> (8 * (3 - i)));
+        uint8_t ack;
+        if(!serial_send_raw(frame, count + 6) ||
+           !serial_receive_raw(&ack, 1, serial_frame_deadline(deadline)))
+            return false;
+        if(ack != SERIAL_ACK) {
+            if(ack == 'V')
+                serial->handshake_prefix = 1;
+            return false;
+        }
+        remaining -= count;
+        next += count;
+    }
+    return remaining == 0;
+}
+
+static bool reply(struct connection *connection, bool ok, const char *message) {
     char line[160];
     size_t size = (size_t)snprintf(line, sizeof(line), "%s %.150s\n",
                                   ok ? "OK" : "ERR", message);
-    send_exact(fd, line, size, timer_ms_gettime64() + REPLY_MS);
+    return send_exact(connection, line, size, timer_ms_gettime64() + REPLY_MS, true);
 }
 
-static void handle_upload(int fd, const uint8_t header[HEADER_SIZE], uint64_t deadline) {
+static void handle_upload(struct connection *connection, const uint8_t header[HEADER_SIZE],
+                          uint64_t deadline) {
     struct request req;
     const char *error = parse_request(header, &req);
     if(error) {
-        reply(fd, false, error);
+        reply(connection, false, error);
         return;
     }
 
+    uint8_t *image = connection->image;
     unsigned generation = target_generation(req.port, req.slot);
     char message[128];
     snprintf(message, sizeof(message), "Receiving %s for %c%u", req.name, 'A' + req.port, req.slot);
     set_status(message);
-    if(!receive_exact(fd, image, req.size, deadline)) {
+    if(!receive_exact(connection, image, req.size, deadline)) {
         set_status("Upload incomplete or timed out");
-        reply(fd, false, "Upload incomplete or timed out");
+        reply(connection, false, "Upload incomplete or timed out");
+        return;
+    }
+    if(connection->serial && connection->serial->remaining) {
+        set_status("Unexpected bytes after upload");
         return;
     }
     if(crc32(image, req.size) != req.crc) {
         set_status("Upload CRC mismatch");
-        reply(fd, false, "Upload CRC mismatch");
+        reply(connection, false, "Upload CRC mismatch");
         return;
     }
 
@@ -194,17 +359,18 @@ static void handle_upload(int fd, const uint8_t header[HEADER_SIZE], uint64_t de
                              req.replace, req.data, message, sizeof(message));
     mutex_unlock(&io_lock);
     set_status(message);
-    reply(fd, ok, message);
+    reply(connection, ok, message);
 }
 
-static void handle_file_request(int fd, const uint8_t *header, bool list) {
+static void handle_file_request(struct connection *connection, const uint8_t *header,
+                                bool list) {
     if(header[4] != FILE_PROTOCOL_VERSION || header[7] != 0) {
-        reply(fd, false, "Unsupported file request.");
+        reply(connection, false, "Unsupported file request.");
         return;
     }
     unsigned port = header[5], slot = header[6];
     if(port >= 4 || slot < 1 || slot > 2) {
-        reply(fd, false, "Use a controller slot from A1 to D2");
+        reply(connection, false, "Use a controller slot from A1 to D2");
         return;
     }
 
@@ -212,23 +378,24 @@ static void handle_file_request(int fd, const uint8_t *header, bool list) {
     if(!list)
         memcpy(name, header + 8, sizeof(name) - 1);
 
+    uint8_t *image = connection->image;
     char message[128];
     uint8_t filename[12];
     size_t size = 0;
     unsigned generation = target_generation(port, slot);
     mutex_lock(&io_lock);
-    bool ok = list ? target_list_files(port, slot, generation, image, sizeof(image), &size,
+    bool ok = list ? target_list_files(port, slot, generation, image, TARGET_FILE_MAX, &size,
                                        message, sizeof(message))
                    : target_read_file(port, slot, generation, name, image, &size, filename,
                                       message, sizeof(message));
     mutex_unlock(&io_lock);
     set_status(message);
     if(!ok) {
-        reply(fd, false, message);
+        reply(connection, false, message);
         return;
     }
-    if(size > sizeof(image)) {
-        reply(fd, false, "VMU file response too large.");
+    if(size > TARGET_FILE_MAX) {
+        reply(connection, false, "VMU file response too large.");
         return;
     }
 
@@ -243,47 +410,334 @@ static void handle_file_request(int fd, const uint8_t *header, bool list) {
         snprintf(status, sizeof(status), "OK %zu %08x %s\n", size, checksum, encoded);
     }
 
-    uint64_t deadline = timer_ms_gettime64() + TRANSFER_MS;
-    if(!send_exact(fd, status, strlen(status), deadline) ||
-       !send_exact(fd, image, size, deadline))
+    uint64_t deadline = timer_ms_gettime64() + connection->transfer_ms;
+    if(!send_exact(connection, status, strlen(status), deadline, size == 0) ||
+       !send_exact(connection, image, size, deadline, true))
         set_status("File transfer incomplete or timed out");
 }
 
-static void handle_request(int fd) {
-    uint8_t header[HEADER_SIZE];
-    uint64_t deadline = timer_ms_gettime64() + TRANSFER_MS;
-    if(!receive_exact(fd, header, REQUEST_TAG_SIZE, deadline)) {
-        reply(fd, false, "Upload header incomplete or timed out");
+enum { MAX_GAME_LIST_SIZE = 4 * 1024 * 1024 };
+
+static size_t game_list_size(const struct gdemu_game *games, size_t count, bool metadata) {
+    size_t size = 0;
+    for(size_t i = 0; i < count; ++i) {
+        const struct gdemu_game *game = &games[i];
+        size += 4 + strlen(game->title);
+        if(metadata) {
+            size += 3;
+            for(size_t j = 0; j < game->collection_count; ++j) {
+                size += 2 + strlen(gdemu_collection_name(game->collections[j]));
+                if(size > MAX_GAME_LIST_SIZE)
+                    return SIZE_MAX;
+            }
+        }
+        if(size > MAX_GAME_LIST_SIZE)
+            return SIZE_MAX;
+    }
+    return size;
+}
+
+static void append_u16(uint8_t **p, uint16_t value) {
+    *(*p)++ = (uint8_t)(value >> 8);
+    *(*p)++ = (uint8_t)value;
+}
+
+static void append_string(uint8_t **p, const char *text) {
+    size_t length = strlen(text);
+    append_u16(p, (uint16_t)length);
+    memcpy(*p, text, length);
+    *p += length;
+}
+
+/* GDML preserves the original slot/title format. GDM2 appends a favorite
+   byte and collection names. The catalog remains cached across disc changes. */
+static void handle_game_list(struct connection *connection, bool metadata) {
+    if(!gdemu_available()) {
+        reply(connection, false, "GDEMU not detected.");
+        return;
+    }
+    const char *error = gdemu_catalog_error();
+    if(error) {
+        reply(connection, false, error);
+        return;
+    }
+
+    size_t count;
+    const struct gdemu_game *games = gdemu_games(&count);
+    size_t size = game_list_size(games, count, metadata);
+    if(size == SIZE_MAX) {
+        reply(connection, false, "Game catalog response too large.");
+        return;
+    }
+    uint8_t *payload = malloc(size ? size : 1);
+    if(!payload) {
+        reply(connection, false, "Not enough memory for the game catalog.");
+        return;
+    }
+    uint8_t *next = payload;
+    for(size_t i = 0; i < count; ++i) {
+        const struct gdemu_game *game = &games[i];
+        append_u16(&next, game->slot);
+        append_string(&next, game->title);
+        if(metadata) {
+            *next++ = game->favorite ? 1 : 0;
+            append_u16(&next, (uint16_t)game->collection_count);
+            for(size_t j = 0; j < game->collection_count; ++j)
+                append_string(&next, gdemu_collection_name(game->collections[j]));
+        }
+    }
+    char status[64];
+    snprintf(status, sizeof(status), "OK %zu %08x\n", size, (unsigned)crc32(payload, size));
+    /* Allow extra time at 2 KB/s for large catalogs on slower links. */
+    uint64_t deadline = timer_ms_gettime64() + connection->transfer_ms +
+                        (connection->transfer_ms == TRANSFER_MS ? 0 : size / 2);
+    if(!send_exact(connection, status, strlen(status), deadline, size == 0) ||
+       !send_exact(connection, payload, size, deadline, true))
+        set_status("Game catalog transfer incomplete or timed out");
+    free(payload);
+}
+
+/* A launch must be the only request in progress (or no request for a local
+   launch). Block new requests before mounting the target disc. */
+static const char *reserve_launch(unsigned slot, bool remote) {
+    if(!gdemu_available())
+        return "GDEMU not detected.";
+    if(slot < 1 || slot > GDEMU_MAX_SLOT)
+        return "GDEMU slot must be between 1 and 9999.";
+    if(dcload_type != DCLOAD_TYPE_NONE)
+        return "Boot DreamPilot from a disc image before launching games.";
+
+    size_t count;
+    const struct gdemu_game *games = gdemu_games(&count);
+    if(!gdemu_catalog_error() && slot != 1) {
+        size_t i = 0;
+        while(i < count && games[i].slot != slot)
+            ++i;
+        if(i == count)
+            return "No game at that GDEMU slot in the catalog.";
+    }
+
+    mutex_lock(&request_lock);
+    if(launch_slot || active_requests != (unsigned)remote) {
+        mutex_unlock(&request_lock);
+        return "Another transfer is in progress. Retry when it finishes.";
+    }
+    launch_slot = slot;
+    char message[64];
+    snprintf(message, sizeof(message), "Preparing GDEMU slot %02u...", slot);
+    set_status(message);
+    mutex_unlock(&request_lock);
+    return NULL;
+}
+
+static void cancel_launch(const char *message) {
+    disc_boot_cancel();
+    mutex_lock(&request_lock);
+    set_status(message);
+    launch_slot = 0;
+    launch_pending = false;
+    mutex_unlock(&request_lock);
+}
+
+/* The caller reserves the launch before starting disc preparation. Local
+   launches use a worker so the receiver can animate its progress dialog. */
+static const char *prepare_launch(unsigned slot, char *message, size_t message_size) {
+    const char *error = gdemu_mount(slot, message, message_size, set_status);
+    if(!error)
+        error = disc_boot_prepare(message, message_size, set_status);
+    if(error)
+        cancel_launch(error);
+    return error;
+}
+
+static void finish_launch(bool acknowledged) {
+    if(!acknowledged) {
+        cancel_launch("Launch cancelled: response was not delivered.");
+        return;
+    }
+    mutex_lock(&request_lock);
+    set_status("Launching selected disc...");
+    launch_pending = true;
+    mutex_unlock(&request_lock);
+}
+
+static void *prepare_local_launch(void *arg) {
+    unsigned slot = (unsigned)(uintptr_t)arg;
+    char message[128];
+    if(!prepare_launch(slot, message, sizeof(message)))
+        finish_launch(true);
+    return NULL;
+}
+
+static void handle_game_launch(struct connection *connection, uint64_t deadline) {
+    uint8_t bytes[2];
+    if(!receive_exact(connection, bytes, sizeof(bytes), deadline) ||
+       (connection->serial && connection->serial->remaining)) {
+        reply(connection, false, "Invalid or incomplete GDEMU launch request.");
+        return;
+    }
+    unsigned slot = (unsigned)bytes[0] << 8 | bytes[1];
+    char error_message[128];
+    const char *error = reserve_launch(slot, true);
+    if(!error)
+        error = prepare_launch(slot, error_message, sizeof(error_message));
+    if(error) {
+        reply(connection, false, error);
+        return;
+    }
+    char message[64];
+    snprintf(message, sizeof(message), "Launching GDEMU slot %u.", slot);
+    finish_launch(reply(connection, true, message));
+}
+
+static void handle_request_body(struct connection *connection, uint8_t header[HEADER_SIZE],
+                                uint64_t started) {
+    uint64_t deadline = started + TRANSFER_MS;
+    if(!memcmp(header, "GDM2", REQUEST_TAG_SIZE)) {
+        /* Older receivers interpret unknown tags as uploads. Padding the
+           request to that header's length lets them reject it immediately,
+           including over serial, so the new client can retry with GDML. */
+        const uint8_t padding[HEADER_SIZE - REQUEST_TAG_SIZE] = {0};
+        if(!receive_exact(connection, header + REQUEST_TAG_SIZE, sizeof(padding), deadline) ||
+           memcmp(header + REQUEST_TAG_SIZE, padding, sizeof(padding))) {
+            reply(connection, false, "Invalid or incomplete game catalog request.");
+            return;
+        }
+        handle_game_list(connection, true);
+        return;
+    }
+    if(!memcmp(header, "GDML", REQUEST_TAG_SIZE)) {
+        handle_game_list(connection, false);
+        return;
+    }
+    if(!memcmp(header, "GDMB", REQUEST_TAG_SIZE)) {
+        handle_game_launch(connection, deadline);
         return;
     }
     if(!memcmp(header, "VMUS", REQUEST_TAG_SIZE)) {
         char slots[3];
         snprintf(slots, sizeof(slots), "%02X", (unsigned)target_slot_mask());
-        reply(fd, true, slots);
+        reply(connection, true, slots);
         return;
     }
     bool list = !memcmp(header, "VMUL", REQUEST_TAG_SIZE);
     if(list || !memcmp(header, "VMUG", REQUEST_TAG_SIZE)) {
         size_t request_size = list ? LIST_REQUEST_SIZE : READ_REQUEST_SIZE;
-        if(!receive_exact(fd, header + REQUEST_TAG_SIZE, request_size - REQUEST_TAG_SIZE, deadline)) {
-            reply(fd, false, "File request incomplete or timed out");
+        if(!receive_exact(connection, header + REQUEST_TAG_SIZE, request_size - REQUEST_TAG_SIZE, deadline)) {
+            reply(connection, false, "File request incomplete or timed out");
             return;
         }
-        handle_file_request(fd, header, list);
+        handle_file_request(connection, header, list);
         return;
     }
-    if(!receive_exact(fd, header + REQUEST_TAG_SIZE, HEADER_SIZE - REQUEST_TAG_SIZE, deadline)) {
-        reply(fd, false, "Upload header incomplete or timed out");
+    if(!receive_exact(connection, header + REQUEST_TAG_SIZE, HEADER_SIZE - REQUEST_TAG_SIZE, deadline)) {
+        reply(connection, false, "Upload header incomplete or timed out");
         return;
     }
-    handle_upload(fd, header, deadline);
+    handle_upload(connection, header, started + connection->transfer_ms);
+}
+
+static void handle_request(struct connection *connection) {
+    uint8_t header[HEADER_SIZE];
+    uint64_t started = timer_ms_gettime64();
+    if(!receive_exact(connection, header, REQUEST_TAG_SIZE, started + TRANSFER_MS)) {
+        reply(connection, false, "Request header incomplete or timed out");
+        return;
+    }
+    mutex_lock(&request_lock);
+    if(launch_slot) {
+        mutex_unlock(&request_lock);
+        reply(connection, false, "A game launch is in progress.");
+        return;
+    }
+    ++active_requests;
+    mutex_unlock(&request_lock);
+    handle_request_body(connection, header, started);
+    mutex_lock(&request_lock);
+    --active_requests;
+    mutex_unlock(&request_lock);
+}
+
+static size_t discovery_reply(uint8_t packet[DISCOVERY_REPLY_SIZE], bool extended) {
+    memcpy(packet, extended ? "VMU3HERE" : "VMU2HERE", DISCOVERY_TAG_SIZE);
+    if(extended) {
+        memcpy(packet + DISCOVERY_SIZE, receiver_id, sizeof(receiver_id));
+        return DISCOVERY_REPLY_SIZE;
+    }
+    return DISCOVERY_SIZE;
+}
+
+static void *serve_serial(void *arg) {
+    (void)arg;
+    static uint8_t image[TARGET_FILE_MAX];
+    uint8_t packet[DISCOVERY_REPLY_SIZE] = {0};
+    size_t tag_length = 0;
+    for(;;) {
+        int byte = serial_read_byte();
+        if(byte < 0) {
+            thd_sleep(1);
+            continue;
+        }
+
+        /* Every valid tag begins with V and contains no other V. */
+        if(byte == 'V')
+            tag_length = 0;
+        else if(tag_length == 0)
+            continue;
+        packet[tag_length++] = (uint8_t)byte;
+        if(tag_length != DISCOVERY_TAG_SIZE)
+            continue;
+        tag_length = 0;
+
+        bool open = !memcmp(packet, "VMU3OPEN", DISCOVERY_TAG_SIZE);
+        if(!open && memcmp(packet, "VMU3FIND", DISCOVERY_TAG_SIZE))
+            continue;
+        if(!serial_receive_raw(packet + DISCOVERY_TAG_SIZE, DISCOVERY_SIZE - DISCOVERY_TAG_SIZE,
+                               timer_ms_gettime64() + SERIAL_FRAME_MS))
+            continue;
+        size_t reply_size = discovery_reply(packet, true);
+        if(!serial_send_raw(packet, reply_size))
+            continue;
+        if(open) {
+            struct serial_stream stream = {0};
+            struct connection connection = {
+                .fd = -1,
+                .serial = &stream,
+                .image = image,
+                .transfer_ms = SERIAL_TRANSFER_MS,
+            };
+            handle_request(&connection);
+            tag_length = stream.handshake_prefix;
+            memcpy(packet, "VM", tag_length);
+        }
+    }
+    return NULL;
+}
+
+static bool start_serial(void) {
+    if(dcload_type == DCLOAD_TYPE_SER)
+        return false;
+    // The W5500 Ethernet driver uses the rear port for SPI.
+    const netif_t *nic;
+    LIST_FOREACH(nic, net_get_if_list(), if_list) {
+        if(!strcmp(nic->name, "w5500"))
+            return false;
+    }
+    scif_set_parameters(SERIAL_BAUD, 1);
+    if(scif_init() < 0 || scif_set_irq_usage(1) < 0)
+        return false;
+    if(!thd_create(true, serve_serial, NULL)) {
+        scif_set_irq_usage(0);
+        return false;
+    }
+    return true;
 }
 
 static void *serve_discovery(void *arg) {
     int fd = (int)(intptr_t)arg;
     for(;;) {
         /* Leave room for an extra byte so oversized datagrams are rejected. */
-        uint8_t packet[DISCOVERY_SIZE + 1];
+        uint8_t packet[DISCOVERY_REPLY_SIZE + 1];
         struct sockaddr_in client;
         socklen_t client_size = sizeof(client);
         ssize_t count = recvfrom(fd, packet, sizeof(packet), 0,
@@ -292,12 +746,15 @@ static void *serve_discovery(void *arg) {
             thd_sleep(50);
             continue;
         }
-        if(count != DISCOVERY_SIZE || memcmp(packet, "VMU2FIND", DISCOVERY_TAG_SIZE))
+        if(count != DISCOVERY_SIZE)
+            continue;
+        bool extended = !memcmp(packet, "VMU3FIND", DISCOVERY_TAG_SIZE);
+        if(!extended && memcmp(packet, "VMU2FIND", DISCOVERY_TAG_SIZE))
             continue;
 
         /* Echo the query nonce and reply from the listening port. */
-        memcpy(packet, "VMU2HERE", DISCOVERY_TAG_SIZE);
-        sendto(fd, packet, DISCOVERY_SIZE, MSG_DONTWAIT,
+        size_t reply_size = discovery_reply(packet, extended);
+        sendto(fd, packet, reply_size, MSG_DONTWAIT,
                (const struct sockaddr *)&client, client_size);
     }
     return NULL;
@@ -315,8 +772,76 @@ static bool start_discovery(const struct sockaddr_in *address) {
     return true;
 }
 
-static void *serve(void *unused) {
-    (void)unused;
+static bool has_ipv4(const netif_t *nic) {
+    return nic && (nic->ip_addr[0] || nic->ip_addr[1] || nic->ip_addr[2] || nic->ip_addr[3]);
+}
+
+static bool prepare_dreampi(void) {
+    if(ppp_init() < 0) {
+        set_status("Could not initialize PPP. Restart to retry.");
+        return false;
+    }
+
+    /* On this path PPP is the only registered interface. The pinned KOS
+       needs a device to initialize sockets, and otherwise tries DHCP on
+       an unaddressed interface. Suppress DHCP until IPCP assigns the
+       real address. Initialize before dialing so incoming PPP packets
+       always find the IP stack ready. */
+    netif_t *nic = LIST_FIRST(net_get_if_list());
+    if(!nic || !(nic->flags & NETIF_NOETH)) {
+        set_status("Could not find the PPP interface. Restart to retry.");
+        return false;
+    }
+    net_ipv4_parse_address(UINT32_C(0x7f000001), nic->ip_addr);
+    int result = net_init(0);
+    memset(nic->ip_addr, 0, sizeof(nic->ip_addr));
+    if(result < 0) {
+        set_status("Could not initialize TCP/IP. Restart to retry.");
+        return false;
+    }
+    return true;
+}
+
+static bool connect_dreampi(void) {
+    if(ppp_set_login("dream", "cast") < 0) {
+        set_status("Could not configure PPP. Restart to retry.");
+        return false;
+    }
+
+    set_status("Dialing DreamPi. This can take up to a minute.");
+    int result = ppp_modem_init("555", 0, NULL);
+    if(result < 0) {
+        switch(result) {
+            case -1:
+                set_status("No Dreamcast modem detected. Attach it and restart.");
+                break;
+            case -2:
+                set_status("No dial tone. Check DreamPi and the phone cable, then restart.");
+                break;
+            case -3:
+                set_status("Could not dial DreamPi. Restart to retry.");
+                break;
+            default:
+                set_status("DreamPi did not connect. Check the setup and restart.");
+                break;
+        }
+        return false;
+    }
+
+    set_status("Negotiating a PPP address with DreamPi.");
+    if(ppp_connect() < 0 || !has_ipv4(net_default_dev)) {
+        set_status("Could not negotiate a DreamPi IPv4 address. Restart to retry.");
+        return false;
+    }
+    return true;
+}
+
+static void *serve(void *mode) {
+    bool modem = (uintptr_t)mode != 0;
+    if(modem && !connect_dreampi())
+        return NULL;
+    static uint8_t image[TARGET_FILE_MAX];
+    unsigned transfer_ms = modem ? MODEM_TRANSFER_MS : TRANSFER_MS;
     int listener = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
     if(listener < 0) {
         set_status("Could not open TCP socket");
@@ -333,13 +858,21 @@ static void *serve(void *unused) {
         close(listener);
         return NULL;
     }
-    set_status(start_discovery(&address) ? "Ready to transfer VMU files" :
-               "LAN discovery unavailable. Specify a host.");
+    if(modem)
+        set_status("Ready to transfer. Use --host with the displayed IP.");
+    else
+        set_status(start_discovery(&address) ? "Ready to transfer VMU files" :
+                   "LAN discovery unavailable. Specify a host.");
 
     for(;;) {
         int client = accept(listener, NULL, NULL);
         if(client >= 0) {
-            handle_request(client);
+            struct connection connection = {
+                .fd = client,
+                .image = image,
+                .transfer_ms = transfer_ms,
+            };
+            handle_request(&connection);
             close(client);
         }
         else if(!would_block()) {
@@ -369,101 +902,154 @@ static void scan_changed_slot(struct slot_view slots[4][2], unsigned *cursor) {
     mutex_unlock(&io_lock);
 }
 
-static void draw_line(unsigned row, const char *line, uint16_t color) {
-    static char previous[SCREEN_ROWS][LINE_CHARS + 1];
-    static uint16_t previous_color[SCREEN_ROWS];
-    char text[LINE_CHARS + 1];
-    snprintf(text, sizeof(text), "%-*.*s", LINE_CHARS, LINE_CHARS, line);
-    if(color == previous_color[row] && !strcmp(previous[row], text))
-        return;
-    memcpy(previous[row], text, sizeof(text));
-    previous_color[row] = color;
-    bfont_draw_str_ex(vram_s + (40 + row * 30) * SCREEN_WIDTH + 40,
-                      SCREEN_WIDTH, color, 0x08a3, 16, true, text);
-}
-
-static void draw_status(const char *message, uint16_t color) {
-    char line[LINE_CHARS + 1];
-    for(unsigned row = STATUS_FIRST_ROW; row < SCREEN_ROWS; ++row) {
-        message += strspn(message, " ");
-        size_t length = strnlen(message, LINE_CHARS);
-        if(message[length] && message[length] != ' ') {
-            size_t space = length;
-            while(space && message[space] != ' ')
-                --space;
-            if(space)
-                length = space;
-        }
-        memcpy(line, message, length);
-        line[length] = '\0';
-        draw_line(row, line, color);
-        message += length;
-    }
-}
-
-static const char *slot_label(const struct slot_view *view) {
-    if(!view->scanned)
-        return "checking";
-    const struct target_info *info = &view->info;
-    if(info->presence == TARGET_NO_CONTROLLER)
-        return "-";
-    if(info->presence == TARGET_NO_VMU)
-        return "no VMU";
-    if(!info->readable)
-        return "unreadable";
-    if(info->title[0])
-        return info->title;
-    return info->game[0] ? info->game : "no game";
-}
-
-static void draw_screen(const struct slot_view slots[4][2]) {
-    const uint16_t white = 0xffff, accent = 0x7fdd, muted = 0xb5d6;
-    char line[128];
-    draw_line(0, "VMU Bridge", accent);
-    const netif_t *nic = net_default_dev;
-    if(nic && (nic->ip_addr[0] || nic->ip_addr[1] || nic->ip_addr[2] || nic->ip_addr[3])) {
-        snprintf(line, sizeof(line), "IP %u.%u.%u.%u   TCP %u",
-                 nic->ip_addr[0], nic->ip_addr[1], nic->ip_addr[2], nic->ip_addr[3], SERVER_PORT);
-        draw_line(1, line, white);
-    }
-    else
-        draw_line(1, nic ? "No IPv4 address. Check link and DHCP." : "Network adapter unavailable.", white);
-    draw_line(3, "PORT  VMU SLOT 1         VMU SLOT 2", muted);
+static void build_ui_snapshot(struct receiver_ui_snapshot *snapshot,
+                              const struct slot_view slots[4][2], bool ethernet,
+                              bool modem, bool waiting_to_dial, bool serial) {
+    memset(snapshot, 0, sizeof(*snapshot));
     for(unsigned port = 0; port < 4; ++port) {
-        if(slots[port][0].scanned && slots[port][1].scanned &&
-           slots[port][0].info.presence == TARGET_NO_CONTROLLER &&
-           slots[port][1].info.presence == TARGET_NO_CONTROLLER) {
-            snprintf(line, sizeof(line), "  %c   No controller", 'A' + port);
+        for(unsigned slot = 0; slot < 2; ++slot) {
+            snapshot->slots[port][slot].scanned = slots[port][slot].scanned;
+            snapshot->slots[port][slot].info = slots[port][slot].info;
         }
-        else {
-            snprintf(line, sizeof(line), "  %c   %-17.16s  %-16.16s", 'A' + port,
-                     slot_label(&slots[port][0]), slot_label(&slots[port][1]));
-        }
-        draw_line(4 + port, line, white);
     }
+    snapshot->ethernet = ethernet;
+    snapshot->modem = modem;
+    snapshot->waiting_to_dial = waiting_to_dial;
+    snapshot->serial = serial;
+    snapshot->serial_in_use = dcload_type == DCLOAD_TYPE_SER;
+    mutex_lock(&request_lock);
+    snapshot->busy = launch_slot != 0 || active_requests != 0;
+    snapshot->launch_slot = launch_slot;
+    snapshot->launch_ready = launch_pending;
     mutex_lock(&status_lock);
-    snprintf(line, sizeof(line), "%s", last_status);
+    snprintf(snapshot->status, sizeof(snapshot->status), "%s", last_status);
     mutex_unlock(&status_lock);
-    draw_status(line, accent);
+    mutex_unlock(&request_lock);
+    if(snapshot->launch_slot)
+        snapshot->launch_spinner_phase = (unsigned)((timer_ms_gettime64() / 80) % RECEIVER_UI_SPINNER_STEPS);
+    snapshot->modem_connected = modem && modem_is_connected();
+
+    const netif_t *nic = net_default_dev;
+    snapshot->has_address = has_ipv4(nic);
+    if(snapshot->has_address)
+        snprintf(snapshot->ip, sizeof(snapshot->ip), "%u.%u.%u.%u",
+                 nic->ip_addr[0], nic->ip_addr[1], nic->ip_addr[2], nic->ip_addr[3]);
+
+    if(!snapshot->launch_slot && modem && snapshot->has_address && !snapshot->modem_connected)
+        snprintf(snapshot->status, sizeof(snapshot->status), "Modem disconnected. Restart to redial.");
+}
+
+static unsigned controller_buttons(void) {
+    unsigned buttons = 0;
+    maple_device_t *device;
+    for(int index = 0; (device = maple_enum_type(index, MAPLE_FUNC_CONTROLLER)); ++index) {
+        const cont_state_t *state = maple_dev_status(device);
+        if(!state)
+            continue;
+        const unsigned pressed = state->buttons;
+        if((pressed & CONT_DPAD_UP) || state->joyy < -64)
+            buttons |= UI_UP;
+        if((pressed & CONT_DPAD_DOWN) || state->joyy > 64)
+            buttons |= UI_DOWN;
+        if((pressed & CONT_DPAD_LEFT) || state->joyx < -64)
+            buttons |= UI_LEFT;
+        if((pressed & CONT_DPAD_RIGHT) || state->joyx > 64)
+            buttons |= UI_RIGHT;
+        if(pressed & CONT_A)
+            buttons |= UI_A;
+        if(pressed & CONT_B)
+            buttons |= UI_B;
+        if(pressed & CONT_X)
+            buttons |= UI_X;
+        if(pressed & CONT_Y)
+            buttons |= UI_Y;
+        if(pressed & CONT_START)
+            buttons |= UI_START;
+        if(state->ltrig >= 128)
+            buttons |= UI_PREV_TAB;
+        if(state->rtrig >= 128)
+            buttons |= UI_NEXT_TAB;
+    }
+    return buttons;
 }
 
 int main(void) {
     dbgio_disable();
-    vid_set_mode(DM_640x480, PM_RGB565);
-    vid_clear(8, 20, 24);
-    bfont_set_encoding(BFONT_CODE_ISO8859_1);
+    vid_set_mode(DM_640x480 | DM_MULTIBUFFER, PM_RGB565);
     target_init();
+    receiver_ui_draw_startup("Checking GDEMU...");
+    gdemu_init();
+    receiver_ui_draw_startup("Starting receiver...");
+    init_receiver_id();
+    bool serial = start_serial();
 
-    if(!net_default_dev)
-        set_status("Connect a Broadband Adapter and restart");
-    else if(!thd_create(true, serve, NULL))
-        set_status("Could not start the TCP receiver");
+    /* KOS registers Ethernet hardware even if starting the interface fails. */
+    bool ethernet = !LIST_EMPTY(net_get_if_list());
+    bool modem = !ethernet && modem_init();
+    bool waiting_to_dial = false;
+    if(net_default_dev) {
+        if(!thd_create(true, serve, NULL))
+            set_status("Could not start the TCP receiver");
+    }
+    else if(ethernet)
+        set_status("Ethernet adapter could not start. Check the connection and restart.");
+    else if(modem) {
+        waiting_to_dial = prepare_dreampi();
+        if(waiting_to_dial)
+            set_status("Modem detected. Press A to dial DreamPi.");
+    }
+    else
+        set_status(serial ? "Ready for serial transfers." :
+                   "Connect a Broadband Adapter, LAN Adapter, or modem and restart.");
 
     struct slot_view slots[4][2] = {0};
     unsigned cursor = 0;
+    static struct receiver_ui ui;
+    receiver_ui_init(&ui, gdemu_available(), gdemu_native_catalog(), waiting_to_dial);
+    struct receiver_ui_snapshot snapshot;
     for(;;) {
-        scan_changed_slot(slots, &cursor);
-        draw_screen(slots);
-        thd_sleep(50);
+        mutex_lock(&request_lock);
+        bool ready_to_launch = launch_pending && active_requests == 0;
+        bool launch_in_progress = launch_slot != 0;
+        bool busy = launch_in_progress || active_requests != 0;
+        mutex_unlock(&request_lock);
+        if(ready_to_launch) {
+            build_ui_snapshot(&snapshot, slots, ethernet, modem, waiting_to_dial, serial);
+            receiver_ui_draw(&ui, &snapshot);
+            /* Give the TCP listener time to close after delivering its reply. */
+            thd_sleep(250);
+            disc_boot_execute();
+        }
+
+        struct receiver_ui_event event = receiver_ui_update(
+            &ui, controller_buttons(), timer_ms_gettime64(), waiting_to_dial, busy,
+            launch_in_progress);
+        if(event.action == UI_ACTION_LAUNCH) {
+            const char *error = reserve_launch(event.slot, false);
+            if(error)
+                set_status(error);
+            else {
+                /* Draw immediately, even if the drive returns an error quickly. */
+                build_ui_snapshot(&snapshot, slots, ethernet, modem, waiting_to_dial, serial);
+                receiver_ui_draw(&ui, &snapshot);
+                if(!thd_create(true, prepare_local_launch, (void *)(uintptr_t)event.slot))
+                    cancel_launch("Could not start disc preparation. Retry.");
+            }
+        }
+        else if(event.action == UI_ACTION_DIAL && waiting_to_dial) {
+            waiting_to_dial = false;
+            if(!thd_create(true, serve, (void *)(uintptr_t)modem))
+                set_status("Could not start the DreamPi receiver. Restart to retry.");
+        }
+
+        mutex_lock(&request_lock);
+        launch_in_progress = launch_slot != 0;
+        mutex_unlock(&request_lock);
+        if(!launch_in_progress)
+            scan_changed_slot(slots, &cursor);
+
+        build_ui_snapshot(&snapshot, slots, ethernet, modem, waiting_to_dial, serial);
+        receiver_ui_draw(&ui, &snapshot);
+        thd_sleep(30);
     }
 }

@@ -1,5 +1,12 @@
+mod card;
+mod connection;
+mod desktop;
 mod discovery;
 mod files;
+mod games;
+mod gui;
+mod menu_image;
+mod serial;
 
 use clap::builder::{NonEmptyStringValueParser, OsStringValueParser, TypedValueParser};
 use clap::error::ErrorKind;
@@ -8,10 +15,11 @@ use std::ffi::{OsStr, OsString};
 use std::fmt;
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, IsTerminal, Read, Write};
-use std::net::{Shutdown, SocketAddr, TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::time::{Duration, Instant};
+use std::time::Duration;
+
+use connection::{Endpoint, Link};
 
 const DEFAULT_PORT: u16 = 17421;
 const PROTOCOL_VERSION: u8 = 2;
@@ -24,7 +32,9 @@ const MAX_FILE_SIZE: usize = 254 * BLOCK_SIZE;
 const MAX_REPLY_SIZE: usize = 512;
 const MAX_VMUS: usize = 8;
 
-/// Transfer standalone games and data files to and from a Dreamcast VMU.
+/// Transfer VMU files and launch games from a Dreamcast GDEMU.
+///
+/// Run without arguments to open the desktop client.
 #[derive(Debug, Parser)]
 #[command(arg_required_else_help = true)]
 struct Cli {
@@ -34,9 +44,16 @@ struct Cli {
 
 #[derive(Debug, Args)]
 struct ConnectionOptions {
-    /// Dreamcast IPv4 address or hostname. Omit to discover receivers on the LAN.
+    /// Connect directly to a Dreamcast IPv4 address or hostname.
+    ///
+    /// With neither --host nor --serial, discover receivers over the network and USB serial.
     #[arg(long, value_name = "HOST", value_parser = NonEmptyStringValueParser::new())]
     host: Option<String>,
+
+    /// Connect directly to a USB serial device, such as /dev/cu.usbserial-123 or COM3.
+    #[arg(long, value_name = "DEVICE", value_parser = NonEmptyStringValueParser::new(),
+        conflicts_with_all = ["host", "port"])]
+    serial: Option<String>,
 
     /// Discovery and transfer network port.
     #[arg(long, default_value_t = DEFAULT_PORT, value_parser = clap::value_parser!(u16).range(1..))]
@@ -104,6 +121,11 @@ enum Transfer {
         #[arg(value_parser = |slot: &str| Slot::parse(slot.as_bytes()))]
         slot: Option<Slot>,
     },
+    /// List and launch games on a GDEMU SD card.
+    Games {
+        #[command(subcommand)]
+        command: games::Command,
+    },
 }
 
 impl Cli {
@@ -114,7 +136,7 @@ impl Cli {
             }
             Transfer::Push { files, .. } => ("push", validate_unique_slots(files)),
             Transfer::Pull { files, .. } => ("pull", validate_unique_slots(files)),
-            Transfer::List { .. } => return Ok(self.transfer),
+            Transfer::List { .. } | Transfer::Games { .. } => return Ok(self.transfer),
         };
         result.map_err(|message| {
             let mut parser = Self::command();
@@ -310,9 +332,9 @@ struct Selection {
 
 const RECEIVER: Selection = Selection {
     item: "Dreamcast",
-    noninteractive_message: "specify --host to choose a Dreamcast without a terminal",
+    noninteractive_message: "specify --host or --serial to choose a Dreamcast without a terminal",
     empty_message:
-        "no Dreamcast receivers found on the local network. Boot the updated transfer image or pass --host.",
+        "no Dreamcast receivers found on the local network or USB serial. Start the receiver or pass --host or --serial.",
 };
 
 const VMU: Selection = Selection {
@@ -322,7 +344,7 @@ const VMU: Selection = Selection {
     empty_message: "no VMUs connected. Insert a VMU and retry.",
 };
 
-fn choose<T: Copy + fmt::Display>(
+fn choose<T: Clone + fmt::Display>(
     choices: &[T],
     selection: &Selection,
     interactive: bool,
@@ -331,7 +353,7 @@ fn choose<T: Copy + fmt::Display>(
 ) -> io::Result<T> {
     match choices {
         [] => return Err(io::Error::other(selection.empty_message)),
-        [only] => return Ok(*only),
+        [only] => return Ok(only.clone()),
         _ => {}
     }
 
@@ -358,14 +380,14 @@ fn choose<T: Copy + fmt::Display>(
         }
         if let Ok(choice) = line.trim().parse::<usize>() {
             if (1..=choices.len()).contains(&choice) {
-                return Ok(choices[choice - 1]);
+                return Ok(choices[choice - 1].clone());
             }
         }
         writeln!(output, "Enter one of the listed numbers.")?;
     }
 }
 
-fn pick<T: Copy + fmt::Display>(choices: &[T], selection: &Selection) -> Result<T, String> {
+fn pick<T: Clone + fmt::Display>(choices: &[T], selection: &Selection) -> Result<T, String> {
     let input = io::stdin();
     choose(
         choices,
@@ -375,29 +397,6 @@ fn pick<T: Copy + fmt::Display>(choices: &[T], selection: &Selection) -> Result<
         io::stderr().lock(),
     )
     .map_err(|error| error.to_string())
-}
-
-fn connect(host: &str, port: u16) -> Result<TcpStream, String> {
-    let addresses = (host, port)
-        .to_socket_addrs()
-        .map_err(|error| format!("could not resolve {host}: {error}"))?;
-    let deadline = Instant::now() + CONNECT_TIMEOUT;
-    let mut last_error = None;
-    for address in addresses.filter(|address| address.is_ipv4()) {
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero() {
-            break;
-        }
-        match TcpStream::connect_timeout(&address, remaining) {
-            Ok(stream) => return Ok(stream),
-            Err(error) => last_error = Some(error),
-        }
-    }
-    let reason = last_error.map_or_else(
-        || String::from("no usable IPv4 address"),
-        |error| error.to_string(),
-    );
-    Err(format!("could not connect to {host}:{port}: {reason}"))
 }
 
 fn read_reply(input: impl BufRead) -> Result<String, String> {
@@ -433,45 +432,22 @@ fn parse_slot_mask(reply: &str) -> Result<Vec<Slot>, String> {
         .collect())
 }
 
-fn query_slots(host: &str, port: u16, help: &str) -> Result<(SocketAddr, Vec<Slot>), String> {
-    let mut connection = connect(host, port)?;
-    let peer = connection
-        .peer_addr()
-        .map_err(|error| format!("getting the Dreamcast address: {error}"))?;
+fn query_slots(receiver: &mut Endpoint, help: &str) -> Result<Vec<Slot>, String> {
+    let mut connection = receiver.connect()?;
     connection
-        .set_read_timeout(Some(TRANSFER_TIMEOUT))
-        .and_then(|()| connection.set_write_timeout(Some(CONNECT_TIMEOUT)))
+        .configure(CONNECT_TIMEOUT)
         .and_then(|()| connection.write_all(b"VMUS"))
-        // An older receiver expects a full upload header. Close the write
+        // An older network receiver expects a full upload header. Close the write
         // half so it can reply immediately instead of waiting for more bytes.
-        .and_then(|()| connection.shutdown(Shutdown::Write))
+        .and_then(|()| connection.finish_request())
         .map_err(|error| format!("requesting VMU slots: {error}"))?;
     let reply = read_reply(BufReader::new(connection))
         .map_err(|error| format!("could not list VMUs: {error}. {help}"))?;
-    Ok((peer, parse_slot_mask(&reply)?))
-}
-
-fn select_host(connection: &ConnectionOptions) -> Result<String, String> {
-    match &connection.host {
-        Some(host) => Ok(host.clone()),
-        None => {
-            let addresses = discovery::discover(connection.port)?;
-            let address = pick(&addresses, &RECEIVER)?;
-            eprintln!("Using Dreamcast at {address}");
-            Ok(address.to_string())
-        }
-    }
-}
-
-fn connect_to_peer(peer: SocketAddr) -> Result<TcpStream, String> {
-    // Use the receiver that supplied the list, even when a hostname has
-    // several addresses.
-    TcpStream::connect_timeout(&peer, CONNECT_TIMEOUT)
-        .map_err(|error| format!("could not connect to {peer}: {error}"))
+    parse_slot_mask(&reply)
 }
 
 fn send_file(
-    mut connection: TcpStream,
+    mut connection: Link,
     slot: Slot,
     name: &str,
     replace: bool,
@@ -479,8 +455,7 @@ fn send_file(
     bytes: &[u8],
 ) -> Result<String, String> {
     connection
-        .set_read_timeout(Some(TRANSFER_TIMEOUT))
-        .and_then(|()| connection.set_write_timeout(Some(TRANSFER_TIMEOUT)))
+        .configure(TRANSFER_TIMEOUT)
         .map_err(|error| format!("configuring timeouts: {error}"))?;
     connection
         .write_all(&request_header(slot, name, replace, data, bytes))
@@ -492,19 +467,18 @@ fn send_file(
 fn connect_to_slot(
     connection: &ConnectionOptions,
     slot: Option<Slot>,
-) -> Result<(TcpStream, Slot), String> {
-    let host = select_host(connection)?;
+) -> Result<(Link, Slot), String> {
+    let mut receiver = connection::select(connection)?;
     if let Some(slot) = slot {
-        return Ok((connect(&host, connection.port)?, slot));
+        return Ok((receiver.connect()?, slot));
     }
-    let (peer, slots) = query_slots(
-        &host,
-        connection.port,
+    let slots = query_slots(
+        &mut receiver,
         "Boot the updated transfer image or specify a VMU slot.",
     )?;
     let slot = pick(&slots, &VMU)?;
     eprintln!("Using VMU in slot {slot}");
-    Ok((connect_to_peer(peer)?, slot))
+    Ok((receiver.connect()?, slot))
 }
 
 fn assign_slots(files: &[FileTarget], occupied: &[Slot]) -> Result<Vec<Slot>, String> {
@@ -539,7 +513,7 @@ fn assign_slots(files: &[FileTarget], occupied: &[Slot]) -> Result<Vec<Slot>, St
 fn transfer_files(
     connection: &ConnectionOptions,
     files: &[FileTarget],
-    mut transfer: impl FnMut(TcpStream, Slot, usize) -> Result<(), String>,
+    mut transfer: impl FnMut(Link, Slot, usize) -> Result<(), String>,
 ) -> Result<ExitCode, String> {
     if files.len() <= 1 {
         let slot = files.first().and_then(|file| file.slot);
@@ -548,16 +522,18 @@ fn transfer_files(
         return Ok(ExitCode::SUCCESS);
     }
 
-    let host = select_host(connection)?;
-    let (peer, occupied) = query_slots(&host, connection.port, "Boot the updated transfer image.")?;
+    let mut receiver = connection::select(connection)?;
+    let occupied = query_slots(&mut receiver, "Boot the updated transfer image.")?;
     let slots = assign_slots(files, &occupied)?;
     let mut failed = 0;
     for (index, (file, slot)) in files.iter().zip(slots).enumerate() {
         let path = file.path.display();
         eprintln!("{slot}: {path}");
-        let result = connect_to_peer(peer).and_then(|connection| transfer(connection, slot, index));
+        let result = receiver
+            .connect()
+            .and_then(|connection| transfer(connection, slot, index));
         if let Err(error) = result {
-            eprintln!("vmu-bridge: {slot}: {path}: {error}");
+            eprintln!("dream-pilot: {slot}: {path}: {error}");
             failed += 1;
         }
     }
@@ -620,14 +596,23 @@ fn execute(transfer: &Transfer) -> Result<ExitCode, String> {
             files::list(connection, slot, io::stdout().lock())?;
             Ok(ExitCode::SUCCESS)
         }
+        Transfer::Games { command } => {
+            games::execute(command, io::stdout().lock())?;
+            Ok(ExitCode::SUCCESS)
+        }
     }
 }
 
 fn main() -> ExitCode {
     let args = std::env::args_os();
     if args.len() == 1 {
-        print!("{}", Cli::command().render_help());
-        return ExitCode::SUCCESS;
+        return match gui::run() {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                eprintln!("dream-pilot: {error}");
+                ExitCode::FAILURE
+            }
+        };
     }
 
     let transfer = Cli::parse_from(args)
@@ -636,7 +621,7 @@ fn main() -> ExitCode {
     match execute(&transfer) {
         Ok(status) => status,
         Err(error) => {
-            eprintln!("vmu-bridge: {error}");
+            eprintln!("dream-pilot: {error}");
             ExitCode::FAILURE
         }
     }
@@ -648,7 +633,7 @@ mod tests {
     use std::net::Ipv4Addr;
 
     fn parse(args: &[&str]) -> Result<Transfer, clap::Error> {
-        Cli::try_parse_from(std::iter::once("vmu-bridge").chain(args.iter().copied()))?
+        Cli::try_parse_from(std::iter::once("dream-pilot").chain(args.iter().copied()))?
             .into_transfer()
     }
 
@@ -658,7 +643,13 @@ mod tests {
         let help = parse(&["--help"]).unwrap_err();
         assert_eq!(help.kind(), ErrorKind::DisplayHelp);
         let help = help.to_string();
-        for fragment in ["Usage: vmu-bridge <COMMAND>", "push", "pull", "list"] {
+        for fragment in [
+            "Usage: dream-pilot <COMMAND>",
+            "push",
+            "pull",
+            "list",
+            "games",
+        ] {
             assert!(help.contains(fragment), "{help}");
         }
 
@@ -671,12 +662,78 @@ mod tests {
             assert_eq!(help.kind(), ErrorKind::DisplayHelp);
             let help = help.to_string();
             assert!(
-                help.contains(&format!("Usage: vmu-bridge {command}")),
+                help.contains(&format!("Usage: dream-pilot {command}")),
                 "{help}"
             );
             assert!(help.contains(argument), "{help}");
             assert!(help.contains(option), "{help}");
             assert!(help.contains("--host <HOST>"), "{help}");
+            assert!(help.contains("--serial <DEVICE>"), "{help}");
+        }
+    }
+
+    #[test]
+    fn parses_gdemu_subcommands_and_connection_options() {
+        let Transfer::Games {
+            command: games::Command::List { connection },
+        } = parse(&["games", "list", "--host", "dc.local", "--port", "17422"]).unwrap()
+        else {
+            panic!("expected a network game list");
+        };
+        assert_eq!(connection.host.as_deref(), Some("dc.local"));
+        assert_eq!(connection.port, 17422);
+
+        let Transfer::Games {
+            command: games::Command::Launch { connection, target },
+        } = parse(&["games", "launch", "--serial", "COM3", "Soulcalibur"]).unwrap()
+        else {
+            panic!("expected a serial game launch");
+        };
+        assert_eq!(connection.serial.as_deref(), Some("COM3"));
+        assert_eq!(target, games::LaunchTarget::Title("Soulcalibur".into()));
+        assert!(matches!(
+            parse(&["games", "launch", "0012"]).unwrap(),
+            Transfer::Games {
+                command: games::Command::Launch {
+                    target: games::LaunchTarget::Slot(12),
+                    ..
+                },
+            }
+        ));
+        for invalid in [
+            &["games", "launch"][..],
+            &["games", "launch", "0"][..],
+            &["games", "launch", "10000"][..],
+            &["games", "list", "--serial", "COM3", "--host", "dc.local"][..],
+            &[
+                "games", "launch", "--serial", "COM3", "--port", "17422", "2",
+            ][..],
+        ] {
+            assert!(parse(invalid).is_err(), "accepted {invalid:?}");
+        }
+        let help = parse(&["games", "launch", "--help"])
+            .unwrap_err()
+            .to_string();
+        assert!(help.contains("<SLOT|TITLE>"), "{help}");
+        assert!(help.contains("--host <HOST>"), "{help}");
+        assert!(help.contains("--serial <DEVICE>"), "{help}");
+    }
+
+    #[test]
+    fn parses_serial_as_an_explicit_transport() {
+        let Transfer::List { connection, .. } =
+            parse(&["list", "--serial", "/dev/cu.usbserial-VMB1", "A1"]).unwrap()
+        else {
+            panic!("expected a list over serial");
+        };
+        assert_eq!(connection.serial.as_deref(), Some("/dev/cu.usbserial-VMB1"));
+        assert!(connection.host.is_none());
+        for invalid in [
+            &["list", "--serial", ""][..],
+            &["list", "--serial", "COM3", "--host", "dc.local"][..],
+            &["list", "--serial", "COM3", "--port", "17422"][..],
+        ] {
+            assert!(parse(invalid).is_err(), "accepted {invalid:?}");
         }
     }
 
@@ -873,7 +930,7 @@ mod tests {
         {
             use std::os::unix::ffi::OsStringExt;
             let arg = OsString::from_vec(b"save\xff.vms:B2".to_vec());
-            let cli = Cli::try_parse_from(["vmu-bridge".into(), "push".into(), arg]).unwrap();
+            let cli = Cli::try_parse_from(["dream-pilot".into(), "push".into(), arg]).unwrap();
             let Transfer::Push { files, .. } = cli.into_transfer().unwrap() else {
                 panic!("expected upload to preserve its non-UTF-8 filename");
             };
@@ -956,7 +1013,7 @@ mod tests {
         assert_eq!(&header[..12], b"VMUP\x02\x00\x01\x03\0\0\x02\0");
 
         let path =
-            std::env::temp_dir().join(format!("vmu-bridge-upload-test-{}.vms", std::process::id()));
+            std::env::temp_dir().join(format!("dream-pilot-upload-test-{}.vms", std::process::id()));
         let vms: Vec<_> = (0..3 * BLOCK_SIZE)
             .map(|offset| (offset * 17 + offset / BLOCK_SIZE) as u8)
             .collect();
