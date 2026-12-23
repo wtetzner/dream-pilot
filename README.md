@@ -1,8 +1,9 @@
 # DreamPilot
 
 DreamPilot transfers standalone games and save data between your computer and
-VMUs connected to a Dreamcast. It can also browse and launch Dreamcast games
-installed on a GDEMU SD card. The client connects to the Dreamcast receiver
+VMUs connected to a Dreamcast. The receiver can also manage files directly
+between connected VMUs and browse and launch Dreamcast games installed on a
+GDEMU SD card. The client connects to the Dreamcast receiver
 over Ethernet, DreamPi, or a USB coder's cable.
 
 ## Release downloads
@@ -88,6 +89,71 @@ Use the port name assigned by your computer.
 | Linux | `./dream-pilot list --serial /dev/ttyUSB0 A1` |
 | Windows | `.\dream-pilot.exe list --serial COM3 A1` |
 
+### Clock and time zone
+
+DreamPilot displays the Dreamcast's clock in the top-right corner. When an
+IPv4 connection becomes available, the receiver queries Cloudflare's public
+NTP service over UDP port 123. Failed requests retry after 5, 15, 30, 60,
+120, then 300 seconds, repeating at the last interval if needed. After a
+successful synchronization the receiver refreshes its time every six hours.
+Transfers and controller navigation remain available while it waits for NTP.
+
+The Dreamcast clock stores local time. DreamPilot defaults to UTC and includes
+named IANA time zones with daylight-saving transitions and fixed UTC offsets
+from UTC−12:00 through UTC+14:00, adjustable to the minute. On the receiver,
+open the **Connection** tab and press **X** to choose a region and city or a
+fixed offset. You can also use the **Clock** page in the desktop client. From the command line:
+
+```sh
+./dream-pilot timezone --list
+./dream-pilot timezone
+./dream-pilot timezone America/Los_Angeles
+./dream-pilot timezone UTC+05:30
+./dream-pilot timezone -- -08:00
+./dream-pilot timezone --host DREAMCAST_IP Asia/Tokyo
+```
+
+The same commands can set a zone over a serial connection. When the receiver
+has an NTP time sample, it adjusts the console clock to the selected zone,
+including seasonal offset changes for named zones. Fixed offsets stay
+constant year-round.
+
+By default, DreamPilot also refreshes the BIOS clock checkpoint in system
+flash after successfully setting the clock from NTP. This is the timestamp
+the BIOS uses to decide when to ask the user to set the clock. It is also
+refreshed when DreamPilot applies a new local time from a previous NTP sample.
+On the receiver, press **Y** in the **Connection** tab to enable or disable
+checkpoint updates. The desktop client's **Clock** page has the same
+setting. From the command line:
+
+```sh
+./dream-pilot checkpoint
+./dream-pilot checkpoint off
+./dream-pilot checkpoint on
+```
+
+DreamPilot saves the zone and checkpoint setting in its own entry in the
+Dreamcast's internal game-settings flash partition. It loads these preferences
+at startup, before NTP synchronization begins. Reselecting already saved
+preferences avoids additional flash writes. No VMU is required. If the
+settings partition is unavailable or full, changes apply for the current
+session and the receiver reports the save failure.
+
+Each distinct checkpoint update appends a new BIOS system settings record
+with the updated timestamp and the rest of the existing record intact.
+The system settings partition has space for 254 records shared with other
+BIOS and network settings. The six-hour refresh interval uses up to four
+new records daily while DreamPilot runs continuously. DreamPilot does not erase or compact either partition.
+When flash cannot accept further updates, the clock still synchronizes and
+the receiver reports the checkpoint failure. A dead clock battery can still
+cause the BIOS to ask for the date and time before DreamPilot runs.
+
+[Dreamcast flash memory layout](https://mc.pp.se/dc/flashmem.html)
+
+The checked-in zone data is generated from the public-domain IANA time zone
+database. See [IANA time zones](https://www.iana.org/time-zones) and
+[Cloudflare's NTP service](https://developers.cloudflare.com/time-services/ntp/usage/).
+
 ## Desktop client
 
 Run `dream-pilot` without arguments (or open the executable) to launch the
@@ -156,6 +222,40 @@ and **Y** to browse collections. Left and right move a page at a time.
 **B** goes back up to Collections from a collection's game list, or to
 All games from the collection picker or the Favorites shortcut. When using
 a modem, press **A** on the Connection tab to dial DreamPi.
+
+## Manage VMUs on the Dreamcast
+
+Switch to **VMUs** on the receiver and press **A** on a connected VMU to open
+its file list. The list shows the file names, types, block counts, modification
+dates, and available space on the card. Press **A** on a file for its VMS
+header descriptions, animated icon, and 72×56 eyecatch (when present), plus
+file actions. The eyecatch supports 16-bit direct color, a 256-color palette,
+and a 16-color palette. Press **X** in file details to inspect the other VMS
+header fields, including its icon palette, animation delay, eyecatch format,
+stored CRC, declared data size, and reserved bytes. Icon frame delays use
+1/30-second units. [Sega VMU Tutorial, VMT-18](https://dreamcast.wiki/wiki/images/a/ab/VMU.pdf#page=38)
+
+Press **B** to go back one level.
+
+- Select **Copy** or **Move** in the file actions, choose a destination VMU,
+  and confirm the operation. Select **Delete** to remove a file after confirmation.
+- To work with several files, use **X** in the list to mark or unmark each file,
+  then **Y** to open the actions for the marked files.
+- Choose **Copy all files** from the actions opened with **Y** to back up the
+  contents of the VMU to another connected card.
+
+The receiver shows available blocks on destination cards. By default, it
+rejects conflicting destination files (including an existing VMU game).
+Press **X** on the confirmation screen to allow replacements explicitly.
+Copies preserve file names, types, timestamps, copy-protection flags, and
+VMS data. A move removes each source file only after its destination copy
+has been written and verified. A backup copies the files and their metadata
+into the destination's filesystem. If a batch fails partway through, the
+receiver reports how many files completed.
+
+Keep both VMUs connected until the operation finishes. You can use these
+features without a computer, network adapter, modem or serial cable. Retry
+remote transfers after the local operation finishes.
 
 ## Use the command-line client
 
@@ -322,14 +422,24 @@ appropriate desktop portal installed for native file dialogs.
 make check
 make check-receiver-ui
 make check-gdrom-command
+make check-vmu-target
+make check-receiver-clock
+make check-receiver-settings
 ```
 
 The host tests cover discovery, slot selection, argument parsing, request and
 response handling, whole-file download validation, and GDEMU catalog parsing
 and launch commands. The receiver UI tests cover controller navigation,
-filters, scrolling, and launch suppression during active transfers. The
-GD-ROM command tests cover drive responses and recovery from timeouts.
-All of these run without a Dreamcast or VMU connected.
+filters, scrolling, launch suppression during active transfers, VMU file
+selection, confirmation, and stale-card handling. The GD-ROM command tests
+cover drive responses and recovery from timeouts. The VMU filesystem tests
+use simulated cards to cover listing, VMS headers and artwork, copying,
+moving, deleting, and file management failures. The clock tests cover NTP
+packet validation, era rollover, retry timing, time-zone transitions, and
+clock synchronization with simulated networking and RTC state. The settings
+flash tests simulate one-to-zero writes, allocation, corruption, and interrupted
+saves, and check that other game records are preserved. All of these run
+without a Dreamcast or VMU connected.
 
 ## Build release assets
 

@@ -9,7 +9,7 @@ else
 CLIENT := dream-pilot
 endif
 
-.PHONY: all disc receiver toolchain client push check check-receiver-ui check-gdrom-command
+.PHONY: all disc receiver toolchain client push check check-receiver-ui check-gdrom-command check-vmu-target check-receiver-clock check-receiver-settings
 
 all: disc client
 
@@ -58,10 +58,31 @@ check:
 
 check-receiver-ui:
 	mkdir -p "$(BUILD)"
-	"$(HOST_CC)" -std=c11 -Wall -Wextra -Werror -I. receiver_ui.c tests/receiver_ui.c -o "$(BUILD)/receiver-ui-test"
+	"$(HOST_CC)" -std=c11 -Wall -Wextra -Werror -I. receiver_ui.c receiver_timezones.c tests/receiver_ui.c -o "$(BUILD)/receiver-ui-test"
 	"$(BUILD)/receiver-ui-test"
 
 check-gdrom-command:
 	mkdir -p "$(BUILD)"
 	"$(HOST_CC)" -std=c11 -Wall -Wextra -Werror -I. -Itests/gdrom-stubs gdrom_command.c tests/gdrom_command.c -o "$(BUILD)/gdrom-command-test"
 	"$(BUILD)/gdrom-command-test"
+
+check-vmu-target:
+	mkdir -p "$(BUILD)"
+	"$(HOST_CC)" -std=c11 -Wall -Wextra -Werror -I. -Itests/vmu-target-stubs vmu_target.c tests/vmu_target.c -o "$(BUILD)/vmu-target-test"
+	"$(BUILD)/vmu-target-test"
+
+check-receiver-clock:
+	mkdir -p "$(BUILD)"
+	"$(HOST_CC)" -std=c11 -Wall -Wextra -Werror -I. receiver_ntp.c tests/receiver_ntp.c -o "$(BUILD)/receiver-ntp-test"
+	"$(BUILD)/receiver-ntp-test"
+	"$(HOST_CC)" -std=c11 -Wall -Wextra -Werror -I. receiver_timezones.c tests/receiver_timezones.c -o "$(BUILD)/receiver-timezones-test"
+	"$(BUILD)/receiver-timezones-test"
+	"$(HOST_CC)" -std=gnu11 -Wall -Wextra -Werror -I. -Itests/receiver-clock-stubs \
+	    -Dsocket=clock_test_socket -Dsendto=clock_test_sendto -Drecvfrom=clock_test_recvfrom \
+	    -Dclose=clock_test_close -Dtime=clock_test_time receiver_clock.c receiver_ntp.c receiver_timezones.c tests/receiver_clock.c -o "$(BUILD)/receiver-clock-test"
+	"$(BUILD)/receiver-clock-test"
+
+check-receiver-settings:
+	mkdir -p "$(BUILD)"
+	"$(HOST_CC)" -std=c11 -Wall -Wextra -Werror -I. -Itests/receiver-settings-stubs receiver_settings.c receiver_timezones.c tests/receiver_settings.c -o "$(BUILD)/receiver-settings-test"
+	"$(BUILD)/receiver-settings-test"

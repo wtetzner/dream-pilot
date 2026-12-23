@@ -4,6 +4,7 @@
 #include <dc/maple.h>
 #include <dc/maple/vmu.h>
 #include <dc/vmufs.h>
+#include <dc/vmu_pkg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -16,6 +17,8 @@ enum {
     ENTRIES_PER_BLOCK = VMU_BLOCK_SIZE / sizeof(vmu_dir_t)
 };
 
+_Static_assert(TARGET_MAX_FILES == ROOT_BLOCK - 1, "One directory entry per user block");
+_Static_assert(TARGET_DATA_FILE == VMU_FILE_DATA && TARGET_GAME_FILE == VMU_FILE_GAME, "File types");
 _Static_assert(TARGET_FILE_MAX == (ROOT_BLOCK - 1) * VMU_BLOCK_SIZE, "File must fit the user area");
 _Static_assert(TARGET_LIST_ENTRY_SIZE == 1 + VMU_FILENAME_SIZE + 2, "Directory entry wire width");
 
@@ -159,9 +162,20 @@ static void display_text(char *out, const void *source, size_t width) {
     out[end] = '\0';
 }
 
+static bool collect_owners(const struct filesystem *fs, int *owner);
+
+static unsigned free_blocks(const struct filesystem *fs) {
+    unsigned count = 0;
+    for(unsigned block = 0; block < fs->root.blk_cnt; ++block)
+        if(fs->fat[block] == VMU_FAT_UNALLOCATED)
+            ++count;
+    return count;
+}
+
 void target_scan(unsigned port, unsigned slot, struct target_info *out) {
     struct mounted_vmu target;
     *out = (struct target_info){.presence = get_target(port, slot, &target)};
+    out->generation = out->presence == TARGET_READY ? target.generation : target_generation(port, slot);
     if(out->presence != TARGET_READY || vmufs_mutex_lock() != 0)
         return;
 
@@ -179,13 +193,21 @@ void target_scan(unsigned port, unsigned slot, struct target_info *out) {
                 display_text(out->title, header, sizeof(out->title) - 1);
             break;
         }
-        out->readable = still_mounted(&target);
+        int owner[ROOT_BLOCK + 1];
+        if(read_block(&target, fs.root.fat_loc, fs.fat) && collect_owners(&fs, owner)) {
+            out->total_blocks = fs.root.blk_cnt;
+            out->free_blocks = free_blocks(&fs);
+            out->capacity_known = true;
+        }
+        out->readable = out->capacity_known && still_mounted(&target);
     }
     free(fs.directory);
     vmufs_mutex_unlock();
 
-    if(!out->readable && !still_mounted(&target))
+    if(!still_mounted(&target)) {
         *out = (struct target_info){.presence = get_target(port, slot, &target)};
+        out->generation = out->presence == TARGET_READY ? target.generation : target_generation(port, slot);
+    }
 }
 
 /* Validate every live chain before treating any block as safe to overwrite.
@@ -301,6 +323,18 @@ bool target_list_files(unsigned port, unsigned slot, unsigned expected_generatio
     return true;
 }
 
+static const char *read_payload(const struct mounted_vmu *target, const struct filesystem *fs,
+                                const vmu_dir_t *entry, uint8_t *image) {
+    unsigned block = entry->firstblk;
+    memset(image, 0, (size_t)entry->filesize * VMU_BLOCK_SIZE);
+    for(unsigned i = 0; i < entry->filesize; ++i) {
+        if(!read_block(target, block, image + (size_t)i * VMU_BLOCK_SIZE))
+            return "Could not read the source file.";
+        block = fs->fat[block];
+    }
+    return NULL;
+}
+
 bool target_read_file(unsigned port, unsigned slot, unsigned expected_generation, const char *name,
                       uint8_t image[TARGET_FILE_MAX], size_t *size, uint8_t filename[12],
                       char *message, size_t message_size) {
@@ -337,14 +371,9 @@ bool target_read_file(unsigned port, unsigned slot, unsigned expected_generation
     }
 
     size_t length = (size_t)match->filesize * VMU_BLOCK_SIZE;
-    memset(image, 0, length);
-    unsigned block = match->firstblk;
     /* load_filesystem validated the complete chain, including its terminator. */
-    for(size_t offset = 0; offset < length; offset += VMU_BLOCK_SIZE) {
-        if(!read_block(&target, block, image + offset))
-            return finish_read(&target, &fs, "Could not read a VMU file block.", message, message_size);
-        block = fs.fat[block];
-    }
+    if(read_payload(&target, &fs, match, image))
+        return finish_read(&target, &fs, "Could not read a VMU file block.", message, message_size);
     memcpy(filename, match->filename, VMU_FILENAME_SIZE);
 
     if(!finish_read(&target, &fs, NULL, message, message_size))
@@ -359,6 +388,145 @@ static bool valid_filename(const char *name) {
        !strcmp(name, ".") || !strcmp(name, ".."))
         return false;
     return strspn(name, "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_.- ") == length;
+}
+
+/* Install preparation also runs against an in-memory destination during batch
+   preflight, using the same allocation rules as the actual write. */
+struct install_plan {
+    int index, existing;
+    unsigned blocks;
+    uint16_t chain[ROOT_BLOCK + 1];
+    bool retire_old_data;
+};
+
+static const char data_conflict[] = "VMU already has that data file. Replacement required.";
+static const char game_conflict[] = "VMU already has a game. Replacement required.";
+
+static const char *prepare_install(const struct filesystem *fs, const int *owner,
+                                   const vmu_dir_t *metadata, bool replace,
+                                   struct install_plan *plan) {
+    char name[VMU_FILENAME_SIZE + 1];
+    directory_name(metadata, name);
+    bool data = metadata->filetype == VMU_FILE_DATA;
+    unsigned blocks = metadata->filesize;
+    if(!blocks || (!data && (blocks < 2 || blocks > GAME_MAX_BLOCKS)))
+        return "Invalid VMU file size.";
+    if(blocks > fs->root.blk_cnt)
+        return "File exceeds the VMU user area.";
+
+    int existing = -1, empty = -1;
+    unsigned entries = fs->root.dir_size * ENTRIES_PER_BLOCK;
+    for(unsigned i = 0; i < entries; ++i) {
+        const vmu_dir_t *entry = &fs->directory[i];
+        if(!entry->filetype) {
+            if(empty < 0)
+                empty = i;
+            continue;
+        }
+
+        char candidate[VMU_FILENAME_SIZE + 1];
+        directory_name(entry, candidate);
+        bool matching_name = strcasecmp(candidate, name) == 0;
+        bool replaceable = data ? entry->filetype == VMU_FILE_DATA && !strcmp(candidate, name)
+                                : entry->filetype == VMU_FILE_GAME;
+        if(replaceable) {
+            if(existing >= 0)
+                return "VMU contains multiple matching entries.";
+            existing = i;
+        } else if(matching_name)
+            return "Another VMU file already uses that name.";
+    }
+    if(existing >= 0 && !replace)
+        return data ? data_conflict : game_conflict;
+
+    int index = existing >= 0 ? existing : empty;
+    if(index < 0)
+        return "VMU directory is full.";
+
+    *plan = (struct install_plan){.index = index, .existing = existing, .blocks = blocks};
+    if(data) {
+        /* Allocate from the high end. If possible keep the previous file intact
+           until the new payload and directory entry have been published. */
+        unsigned found = 0;
+        for(unsigned block = fs->root.blk_cnt; block-- && found < blocks;)
+            if(fs->fat[block] == VMU_FAT_UNALLOCATED)
+                plan->chain[found++] = block;
+        plan->retire_old_data = existing >= 0 && found == blocks;
+        if(existing >= 0) {
+            for(unsigned block = fs->root.blk_cnt; block-- && found < blocks;)
+                if(owner[block] == existing)
+                    plan->chain[found++] = block;
+        }
+        if(found != blocks)
+            return "VMU does not have enough free space for the data file.";
+    } else {
+        /* Games need block zero and consecutive blocks. */
+        for(unsigned block = 0; block < blocks; ++block) {
+            bool reclaimable = existing >= 0 && owner[block] == existing;
+            if(!reclaimable && fs->fat[block] != VMU_FAT_UNALLOCATED)
+                return "VMU needs contiguous free space from block 0. Back up and move data files.";
+            plan->chain[block] = block;
+        }
+    }
+    return NULL;
+}
+
+static void free_chain(struct filesystem *fs, const int *owner, int index) {
+    for(unsigned block = 0; block < fs->root.blk_cnt; ++block)
+        if(owner[block] == index)
+            fs->fat[block] = VMU_FAT_UNALLOCATED;
+}
+
+static void stage_install(struct filesystem *fs, const int *owner,
+                          const vmu_dir_t *metadata, const struct install_plan *plan) {
+    if(plan->existing >= 0 && !plan->retire_old_data)
+        free_chain(fs, owner, plan->existing);
+    for(unsigned i = 0; i < plan->blocks; ++i)
+        fs->fat[plan->chain[i]] = i + 1 < plan->blocks ? plan->chain[i + 1] : VMU_FAT_LAST_IN_FILE;
+
+    vmu_dir_t *entry = &fs->directory[plan->index];
+    *entry = *metadata;
+    entry->firstblk = plan->chain[0];
+    entry->dirty = 0;
+}
+
+static const char *commit_install(const struct mounted_vmu *target, struct filesystem *fs,
+                                  const int *owner, const vmu_dir_t *metadata,
+                                  const struct install_plan *plan, const uint8_t *image,
+                                  bool *write_started) {
+    uint16_t old_fat[ROOT_BLOCK + 1];
+    memcpy(old_fat, fs->fat, sizeof(old_fat));
+    stage_install(fs, owner, metadata, plan);
+
+    /* Verify payload before publishing metadata. A replacement can reuse
+       some of its existing blocks if a new chain is unavailable. */
+    for(unsigned remaining = plan->blocks; remaining; --remaining) {
+        unsigned i = remaining - 1;
+        *write_started = true;
+        if(!write_verified(target, plan->chain[i], image + i * VMU_BLOCK_SIZE))
+            return "File block write or verification failed. Check the VMU before ejecting.";
+    }
+    if(memcmp(old_fat, fs->fat, sizeof(old_fat)) &&
+       !write_verified(target, fs->root.fat_loc, fs->fat))
+        return "VMU FAT write or verification failed. Check the VMU before ejecting.";
+
+    unsigned group = plan->index / ENTRIES_PER_BLOCK;
+    if(!write_verified(target, fs->root.dir_loc - group,
+                       fs->directory + group * ENTRIES_PER_BLOCK))
+        return "VMU directory write or verification failed. Check the VMU before ejecting.";
+
+    if(plan->retire_old_data) {
+        free_chain(fs, owner, plan->existing);
+        if(!write_verified(target, fs->root.fat_loc, fs->fat))
+            return "Data file installed, but cleanup of its old FAT chain failed.";
+    }
+    return NULL;
+}
+
+static void bump_generation(unsigned port, unsigned slot) {
+    irq_mask_t irq = arch_irq_disable();
+    ++generations[port][slot - 1];
+    arch_irq_restore(irq);
 }
 
 bool target_install(unsigned port, unsigned slot, unsigned expected_generation, const char *name,
@@ -384,150 +552,29 @@ bool target_install(unsigned port, unsigned slot, unsigned expected_generation, 
     if(error)
         goto done;
 
-    int existing = -1, empty = -1;
-    unsigned entries = fs.root.dir_size * ENTRIES_PER_BLOCK;
-    for(unsigned i = 0; i < entries; ++i) {
-        const vmu_dir_t *entry = &fs.directory[i];
-        if(!entry->filetype) {
-            if(empty < 0)
-                empty = i;
-            continue;
-        }
+    vmu_dir_t metadata = {0};
+    metadata.filetype = data ? VMU_FILE_DATA : VMU_FILE_GAME;
+    memcpy(metadata.filename, name, strlen(name));
+    metadata.filesize = size / VMU_BLOCK_SIZE;
+    metadata.hdroff = data ? 0 : 1;
+    vmufs_dir_fill_time(&metadata);
 
-        char candidate[VMU_FILENAME_SIZE + 1];
-        directory_name(entry, candidate);
-        bool matching_name = strcasecmp(candidate, name) == 0;
-        bool replaceable = data ? entry->filetype == VMU_FILE_DATA && !strcmp(candidate, name)
-                                : entry->filetype == VMU_FILE_GAME;
-        if(replaceable) {
-            if(existing >= 0) {
-                error = "VMU contains multiple matching entries.";
-                goto done;
-            }
-            existing = i;
-        } else if(matching_name) {
-            error = "Another VMU file already uses that name.";
-            goto done;
-        }
-    }
-    if(existing >= 0 && !replace) {
-        error = data ? "VMU already has that data file. Use --replace to overwrite it."
-                     : "VMU already has a game. Use --replace to overwrite it.";
-        goto done;
-    }
-
-    int index = existing >= 0 ? existing : empty;
-    if(index < 0) {
-        error = "VMU directory is full.";
-        goto done;
-    }
-
-    unsigned blocks = size / VMU_BLOCK_SIZE;
-    if(blocks > fs.root.blk_cnt) {
-        error = "File exceeds the VMU user area.";
-        goto done;
-    }
-
-    uint16_t chain[ROOT_BLOCK + 1];
-    bool retire_old_data = false;
-    if(data) {
-        /* Allocate saves from the high end, and keep an existing file intact
-           during the payload write if there is space for a fresh chain. */
-        unsigned found = 0;
-        for(unsigned block = fs.root.blk_cnt; block-- && found < blocks;) {
-            if(fs.fat[block] == VMU_FAT_UNALLOCATED)
-                chain[found++] = block;
-        }
-        retire_old_data = existing >= 0 && found == blocks;
-        if(existing >= 0) {
-            for(unsigned block = fs.root.blk_cnt; block-- && found < blocks;) {
-                if(owner[block] == existing)
-                    chain[found++] = block;
-            }
-        }
-        if(found != blocks) {
-            error = "VMU does not have enough free space for the data file.";
-            goto done;
-        }
-    } else {
-        /* Games need block zero and consecutive blocks. */
-        for(unsigned block = 0; block < blocks; ++block) {
-            bool reclaimable = existing >= 0 && owner[block] == existing;
-            if(!reclaimable && fs.fat[block] != VMU_FAT_UNALLOCATED) {
-                error = "VMU needs contiguous free space from block 0. Back up and move data files.";
-                goto done;
-            }
-            chain[block] = block;
-        }
-    }
-
-    /* Reclaim only the old file's validated chain. Preserve every other FAT
-       entry and keep a replacement in its existing directory slot. */
-    uint16_t old_fat[ROOT_BLOCK + 1];
-    memcpy(old_fat, fs.fat, sizeof(old_fat));
-    if(existing >= 0 && !retire_old_data) {
-        for(unsigned block = 0; block < fs.root.blk_cnt; ++block) {
-            if(owner[block] == existing)
-                fs.fat[block] = VMU_FAT_UNALLOCATED;
-        }
-    }
-    for(unsigned i = 0; i < blocks; ++i)
-        fs.fat[chain[i]] = i + 1 < blocks ? chain[i + 1] : VMU_FAT_LAST_IN_FILE;
-
-    vmu_dir_t *entry = &fs.directory[index];
-    memset(entry, 0, sizeof(*entry));
-    entry->filetype = data ? VMU_FILE_DATA : VMU_FILE_GAME;
-    memcpy(entry->filename, name, strlen(name));
-    entry->firstblk = chain[0];
-    entry->filesize = blocks;
-    entry->hdroff = data ? 0 : 1;
-    vmufs_dir_fill_time(entry);
-
-    /* Verify all payload blocks before publishing metadata. Replacing a file
-       can overwrite some of its existing blocks before metadata is committed. */
-    for(unsigned remaining = blocks; remaining; --remaining) {
-        unsigned i = remaining - 1;
-        write_started = true;
-        if(!write_verified(&target, chain[i], image + i * VMU_BLOCK_SIZE)) {
-            error = "File block write or verification failed. Check the VMU before ejecting.";
-            goto done;
-        }
-    }
-    if(memcmp(old_fat, fs.fat, sizeof(old_fat)) &&
-       !write_verified(&target, fs.root.fat_loc, fs.fat)) {
-        error = "VMU FAT write or verification failed. Check the VMU before ejecting.";
-        goto done;
-    }
-    unsigned dir_group = index / ENTRIES_PER_BLOCK;
-    if(!write_verified(&target, fs.root.dir_loc - dir_group,
-                       fs.directory + dir_group * ENTRIES_PER_BLOCK)) {
-        error = "VMU directory write or verification failed. Check the VMU before ejecting.";
-        goto done;
-    }
-
-    if(retire_old_data) {
-        /* The directory now points at the verified replacement. Free the old
-           chain only after that entry has been published. */
-        for(unsigned block = 0; block < fs.root.blk_cnt; ++block) {
-            if(owner[block] == existing)
-                fs.fat[block] = VMU_FAT_UNALLOCATED;
-        }
-        if(!write_verified(&target, fs.root.fat_loc, fs.fat)) {
-            error = "Data file installed, but cleanup of its old FAT chain failed.";
-            goto done;
-        }
-    }
+    struct install_plan plan;
+    error = prepare_install(&fs, owner, &metadata, replace, &plan);
+    if(error == data_conflict)
+        error = "VMU already has that data file. Use --replace to overwrite it.";
+    else if(error == game_conflict)
+        error = "VMU already has a game. Use --replace to overwrite it.";
+    if(!error)
+        error = commit_install(&target, &fs, owner, &metadata, &plan, image, &write_started);
 
 done:
     free(fs.directory);
     if(target.device && !still_mounted(&target))
         error = write_started ? "VMU disconnected during the write. Check the card before use."
                               : "VMU disconnected before the write.";
-    if(write_started) {
-        irq_mask_t irq = arch_irq_disable();
-        ++generations[port][slot - 1];
-        arch_irq_restore(irq);
-    }
+    if(write_started)
+        bump_generation(port, slot);
     vmufs_mutex_unlock();
 
     if(error) {
@@ -536,5 +583,419 @@ done:
     }
     snprintf(message, message_size, "%c%u: installed %s (%u blocks).",
              'A' + port, slot, name, (unsigned)(size / VMU_BLOCK_SIZE));
+    return true;
+}
+
+static unsigned from_bcd(uint8_t value) {
+    return 10 * (value >> 4) + (value & 15);
+}
+
+static void display_timestamp(char out[20], const vmu_timestamp_t *timestamp) {
+    const uint8_t *bytes = (const uint8_t *)timestamp;
+    for(unsigned i = 0; i < 7; ++i) {
+        if((bytes[i] >> 4) > 9 || (bytes[i] & 15) > 9) {
+            snprintf(out, 20, "Unknown");
+            return;
+        }
+    }
+    unsigned month = from_bcd(timestamp->month), day = from_bcd(timestamp->day);
+    unsigned hour = from_bcd(timestamp->hour), minute = from_bcd(timestamp->min);
+    unsigned second = from_bcd(timestamp->sec);
+    if(month == 0 || month > 12 || day == 0 || day > 31 || hour > 23 || minute > 59 || second > 59) {
+        snprintf(out, 20, "Unknown");
+        return;
+    }
+    snprintf(out, 20, "%02x%02x-%02x-%02x %02x:%02x:%02x", timestamp->cent, timestamp->year,
+             timestamp->month, timestamp->day, timestamp->hour, timestamp->min, timestamp->sec);
+}
+
+bool target_catalog_read(unsigned port, unsigned slot, unsigned expected_generation,
+                         struct target_catalog *out, char *message, size_t message_size) {
+    memset(out, 0, sizeof(*out));
+    if(vmufs_mutex_lock() != 0) {
+        snprintf(message, message_size, "VMU filesystem is busy.");
+        return false;
+    }
+
+    struct mounted_vmu target = {0};
+    struct filesystem fs = {0};
+    int owner[ROOT_BLOCK + 1];
+    const char *error = load_filesystem(port, slot, expected_generation, &target, &fs, owner);
+    if(error)
+        return finish_read(&target, &fs, error, message, message_size);
+
+    out->generation = target.generation;
+    out->total_blocks = fs.root.blk_cnt;
+    out->free_blocks = free_blocks(&fs);
+    unsigned entries = fs.root.dir_size * ENTRIES_PER_BLOCK;
+    for(unsigned i = 0; i < entries; ++i) {
+        const vmu_dir_t *entry = &fs.directory[i];
+        if(!entry->filetype)
+            continue;
+        /* collect_owners established that each live entry owns at least one
+           distinct user block, so all live entries fit in the catalog. */
+        struct target_file *file = &out->files[out->count++];
+        memcpy(file->name, entry->filename, sizeof(file->name));
+        display_text(file->display_name, entry->filename, sizeof(entry->filename));
+        file->type = entry->filetype;
+        file->protected_file = entry->copyprotect != VMU_FILE_COPYABLE;
+        file->blocks = entry->filesize;
+        file->directory_index = i;
+        display_timestamp(file->modified, &entry->timestamp);
+    }
+    return finish_read(&target, &fs, NULL, message, message_size);
+}
+
+static const vmu_dir_t *selected_entry(const struct filesystem *fs, const struct target_file *file) {
+    if(file->directory_index >= fs->root.dir_size * ENTRIES_PER_BLOCK)
+        return NULL;
+    const vmu_dir_t *entry = &fs->directory[file->directory_index];
+    if(!entry->filetype || entry->filetype != file->type || entry->filesize != file->blocks ||
+       (entry->copyprotect != VMU_FILE_COPYABLE) != file->protected_file ||
+       memcmp(entry->filename, file->name, sizeof(file->name)))
+        return NULL;
+    return entry;
+}
+
+static unsigned file_block(const struct filesystem *fs, const vmu_dir_t *entry, unsigned offset) {
+    unsigned block = entry->firstblk;
+    for(unsigned i = 0; i < offset; ++i)
+        block = fs->fat[block];
+    return block;
+}
+
+static uint32_t artwork_color(uint16_t argb4444) {
+    uint32_t a = ((argb4444 >> 12) & 15) * 17u;
+    uint32_t r = ((argb4444 >> 8) & 15) * 17u;
+    uint32_t g = ((argb4444 >> 4) & 15) * 17u;
+    uint32_t b = (argb4444 & 15) * 17u;
+    return (a << 24) | (r << 16) | (g << 8) | b;
+}
+
+enum {
+    ICON_BYTES = 32 * 32 / 2,
+    EYECATCH_PIXELS = 72 * 56,
+};
+
+static int eyecatch_bytes(uint16_t type) {
+    switch(type) {
+        case VMUPKG_EC_NONE: return 0;
+        case VMUPKG_EC_16BIT: return EYECATCH_PIXELS * 2;
+        case VMUPKG_EC_256COL: return 256 * 2 + EYECATCH_PIXELS;
+        case VMUPKG_EC_16COL: return 16 * 2 + EYECATCH_PIXELS / 2;
+        default: return -1;
+    }
+}
+
+static uint16_t artwork_word(const uint8_t *bytes) {
+    return bytes[0] | (uint16_t)bytes[1] << 8;
+}
+
+static void decode_4bpp(uint32_t *out, const uint8_t *pixels, size_t count,
+                         const uint16_t *palette) {
+    for(size_t i = 0; i < count; ++i) {
+        out[i * 2] = artwork_color(palette[pixels[i] >> 4]);
+        out[i * 2 + 1] = artwork_color(palette[pixels[i] & 15]);
+    }
+}
+
+static void decode_eyecatch(uint32_t *out, const uint8_t *data, uint16_t type) {
+    switch(type) {
+        case VMUPKG_EC_16BIT:
+            for(size_t i = 0; i < EYECATCH_PIXELS; ++i)
+                out[i] = artwork_color(artwork_word(data + i * 2));
+            break;
+        case VMUPKG_EC_256COL:
+            for(size_t i = 0; i < EYECATCH_PIXELS; ++i)
+                out[i] = artwork_color(artwork_word(data + data[512 + i] * 2));
+            break;
+        case VMUPKG_EC_16COL: {
+            uint16_t palette[16];
+            for(size_t i = 0; i < 16; ++i)
+                palette[i] = artwork_word(data + i * 2);
+            decode_4bpp(out, data + 32, EYECATCH_PIXELS / 2, palette);
+            break;
+        }
+    }
+}
+
+bool target_details_read(unsigned port, unsigned slot, unsigned expected_generation,
+                         const struct target_file *file, struct target_file_details *out,
+                         char *message, size_t message_size) {
+    memset(out, 0, sizeof(*out));
+    if(vmufs_mutex_lock() != 0) {
+        snprintf(message, message_size, "VMU filesystem is busy.");
+        return false;
+    }
+
+    struct mounted_vmu target = {0};
+    struct filesystem fs = {0};
+    int owner[ROOT_BLOCK + 1];
+    const char *error = load_filesystem(port, slot, expected_generation, &target, &fs, owner);
+    if(error)
+        return finish_read(&target, &fs, error, message, message_size);
+    const vmu_dir_t *entry = selected_entry(&fs, file);
+    if(!entry)
+        return finish_read(&target, &fs, "The file changed since opening this VMU.", message, message_size);
+
+    out->header_offset = entry->hdroff;
+    /* ICONDATA_VMS uses its own layout, and some files have no VMS header. */
+    if(!is_vms_file(entry) || !memcmp(entry->filename, "ICONDATA_VMS", VMU_FILENAME_SIZE) ||
+       entry->hdroff >= entry->filesize)
+        return finish_read(&target, &fs, NULL, message, message_size);
+
+    uint8_t header_block[VMU_BLOCK_SIZE] = {0};
+    unsigned block = file_block(&fs, entry, entry->hdroff);
+    if(!read_block(&target, block, header_block))
+        return finish_read(&target, &fs, "Could not read the VMS header.", message, message_size);
+
+    vmu_hdr_t header;
+    memcpy(&header, header_block, sizeof(header));
+    out->has_header = true;
+    display_text(out->short_description, header.desc_short, sizeof(header.desc_short));
+    display_text(out->long_description, header.desc_long, sizeof(header.desc_long));
+    display_text(out->application, header.app_id, sizeof(header.app_id));
+    out->icon_count = header.icon_cnt;
+    out->icon_anim_speed = header.icon_anim_speed;
+    out->eyecatch_type = header.eyecatch_type;
+    out->crc = header.crc;
+    out->data_length = header.data_len;
+    memcpy(out->reserved, header.reserved, sizeof(out->reserved));
+    memcpy(out->icon_palette, header.icon_pal, sizeof(out->icon_palette));
+
+    size_t available = (size_t)(entry->filesize - entry->hdroff) * VMU_BLOCK_SIZE;
+    size_t icon_end = sizeof(header) + (size_t)header.icon_cnt * ICON_BYTES;
+    if(header.icon_cnt > 3 || icon_end > available) {
+        out->artwork_truncated = true;
+        return finish_read(&target, &fs, NULL, message, message_size);
+    }
+    int eye_size = eyecatch_bytes(header.eyecatch_type);
+    if(eye_size < 0 || (size_t)eye_size > available - icon_end) {
+        /* A damaged eyecatch should still allow complete icons to be shown. */
+        out->artwork_truncated = true;
+        eye_size = 0;
+    }
+
+    if(!header.icon_cnt && !eye_size)
+        return finish_read(&target, &fs, NULL, message, message_size);
+
+    /* Artwork follows the header and can cross fragmented FAT chains.
+       Read only the blocks needed for complete, validated graphics. */
+    size_t bytes = icon_end + (size_t)eye_size;
+    size_t blocks = (bytes + VMU_BLOCK_SIZE - 1) / VMU_BLOCK_SIZE;
+    uint8_t *artwork = calloc(blocks, VMU_BLOCK_SIZE);
+    if(!artwork)
+        return finish_read(&target, &fs, "Could not allocate VMS artwork.", message, message_size);
+    memcpy(artwork, header_block, VMU_BLOCK_SIZE);
+    for(size_t i = 1; i < blocks; ++i) {
+        block = fs.fat[block];
+        if(!read_block(&target, block, artwork + i * VMU_BLOCK_SIZE)) {
+            free(artwork);
+            return finish_read(&target, &fs, "Could not read the VMS artwork.", message, message_size);
+        }
+    }
+    for(size_t i = 0; i < header.icon_cnt; ++i)
+        decode_4bpp(out->icon[i], artwork + sizeof(header) + i * ICON_BYTES,
+                    ICON_BYTES, header.icon_pal);
+    out->has_icon = header.icon_cnt != 0;
+    if(eye_size) {
+        decode_eyecatch(out->eyecatch, artwork + icon_end, header.eyecatch_type);
+        out->has_eyecatch = true;
+    }
+    free(artwork);
+    return finish_read(&target, &fs, NULL, message, message_size);
+}
+
+
+static const char *delete_entry(const struct mounted_vmu *target, struct filesystem *fs,
+                                const int *owner, unsigned index, bool *write_started) {
+    /* Remove the directory reference before freeing its blocks. An interrupted
+       deletion can strand allocated blocks, but never publishes a live entry
+       referring to blocks that can be allocated to another file. */
+    memset(&fs->directory[index], 0, sizeof(fs->directory[index]));
+    unsigned group = index / ENTRIES_PER_BLOCK;
+    *write_started = true;
+    if(!write_verified(target, fs->root.dir_loc - group, fs->directory + group * ENTRIES_PER_BLOCK))
+        return "Could not remove the source directory entry. Check the VMU.";
+    free_chain(fs, owner, index);
+    if(!write_verified(target, fs->root.fat_loc, fs->fat))
+        return "File removed, but freeing its blocks failed. Check the VMU.";
+    return NULL;
+}
+
+static const char *validate_selection(const struct filesystem *source, enum target_operation operation,
+                                      const struct target_file *files, size_t count, unsigned *order) {
+    unsigned games = 0;
+    for(size_t i = 0; i < count; ++i) {
+        const vmu_dir_t *entry = selected_entry(source, &files[i]);
+        if(!entry)
+            return "A selected file changed since opening this VMU.";
+        if(operation != TARGET_DELETE && !is_vms_file(entry))
+            return "A selected file has an unsupported file type.";
+        if(entry->filetype == VMU_FILE_GAME)
+            ++games;
+        for(size_t j = 0; j < i; ++j) {
+            if(files[i].directory_index == files[j].directory_index)
+                return "The same file was selected more than once.";
+            if(operation != TARGET_DELETE) {
+                const vmu_dir_t *previous = &source->directory[files[j].directory_index];
+                char first[VMU_FILENAME_SIZE + 1], second[VMU_FILENAME_SIZE + 1];
+                directory_name(entry, first);
+                directory_name(previous, second);
+                if(!strcasecmp(first, second))
+                    return "Selected files have conflicting names.";
+            }
+        }
+    }
+    if(operation != TARGET_DELETE && games > 1)
+        return "Only one VMU game can be installed on a card.";
+
+    /* A game requires contiguous blocks starting at block zero. Copy it
+       before allocating saves, which are allocated from the high end. */
+    size_t game_index = 0, data_index = games;
+    for(size_t i = 0; i < count; ++i) {
+        if(files[i].type == VMU_FILE_GAME)
+            order[game_index++] = files[i].directory_index;
+        else
+            order[data_index++] = files[i].directory_index;
+    }
+    return NULL;
+}
+
+static const char *preflight_copy(const struct filesystem *source, const struct filesystem *destination,
+                                  const unsigned *order, size_t count, bool replace) {
+    struct filesystem simulated = *destination;
+    size_t directory_bytes = (size_t)destination->root.dir_size * VMU_BLOCK_SIZE;
+    simulated.directory = malloc(directory_bytes);
+    if(!simulated.directory)
+        return "Out of memory checking destination space.";
+    memcpy(simulated.directory, destination->directory, directory_bytes);
+    const char *error = NULL;
+    for(size_t i = 0; i < count; ++i) {
+        const vmu_dir_t *entry = &source->directory[order[i]];
+        int owner[ROOT_BLOCK + 1];
+        struct install_plan plan;
+        if(!collect_owners(&simulated, owner)) {
+            error = "Destination has an inconsistent FAT or directory.";
+            break;
+        }
+        error = prepare_install(&simulated, owner, entry, replace, &plan);
+        if(error)
+            break;
+        stage_install(&simulated, owner, entry, &plan);
+        if(plan.retire_old_data)
+            free_chain(&simulated, owner, plan.existing);
+    }
+    free(simulated.directory);
+    return error;
+}
+
+bool target_manage(unsigned source_port, unsigned source_slot, unsigned source_generation,
+                   unsigned destination_port, unsigned destination_slot, unsigned destination_generation,
+                   enum target_operation operation, const struct target_file *files, size_t count,
+                   bool replace, size_t *completed, unsigned *source_after_generation,
+                   char *message, size_t message_size) {
+    *completed = 0;
+    *source_after_generation = source_generation;
+    if(!count || count > TARGET_MAX_FILES ||
+       (operation != TARGET_COPY && operation != TARGET_MOVE && operation != TARGET_DELETE) ||
+       (operation != TARGET_DELETE && source_port == destination_port && source_slot == destination_slot)) {
+        snprintf(message, message_size, "Invalid VMU file selection or destination.");
+        return false;
+    }
+    if(vmufs_mutex_lock() != 0) {
+        snprintf(message, message_size, "VMU filesystem is busy.");
+        return false;
+    }
+
+    struct mounted_vmu source = {0}, destination = {0};
+    struct filesystem src = {0}, dst = {0};
+    int source_owner[ROOT_BLOCK + 1], destination_owner[ROOT_BLOCK + 1];
+    bool source_write = false, destination_write = false;
+    uint8_t *image = NULL;
+    unsigned order[TARGET_MAX_FILES];
+    const char *error = load_filesystem(source_port, source_slot, source_generation, &source, &src, source_owner);
+    if(error)
+        goto done;
+    error = validate_selection(&src, operation, files, count, order);
+    if(error)
+        goto done;
+
+    if(operation != TARGET_DELETE) {
+        error = load_filesystem(destination_port, destination_slot, destination_generation,
+                                &destination, &dst, destination_owner);
+        if(error)
+            goto done;
+        error = preflight_copy(&src, &dst, order, count, replace);
+        if(error)
+            goto done;
+        image = malloc(TARGET_FILE_MAX);
+        if(!image) {
+            error = "Out of memory copying VMU files.";
+            goto done;
+        }
+    }
+
+    for(size_t i = 0; i < count; ++i) {
+        if(!still_mounted(&source)) {
+            error = "The source VMU was disconnected.";
+            break;
+        }
+        unsigned index = order[i];
+        const vmu_dir_t *entry = &src.directory[index];
+        if(operation != TARGET_DELETE) {
+            if(!still_mounted(&destination)) {
+                error = "The destination VMU was disconnected.";
+                break;
+            }
+            struct install_plan plan;
+            error = prepare_install(&dst, destination_owner, entry, replace, &plan);
+            if(!error)
+                error = read_payload(&source, &src, entry, image);
+            if(!error)
+                error = commit_install(&destination, &dst, destination_owner, entry, &plan, image, &destination_write);
+            if(error)
+                break;
+            if(!collect_owners(&dst, destination_owner)) {
+                error = "Destination filesystem became inconsistent after installation.";
+                break;
+            }
+        }
+        if(operation != TARGET_COPY) {
+            /* Do not remove the original when the verified destination has
+               disappeared before deletion. */
+            if(operation == TARGET_MOVE && !still_mounted(&destination)) {
+                error = "Copy verified, but destination disconnected before moving the original.";
+                break;
+            }
+            error = delete_entry(&source, &src, source_owner, index, &source_write);
+            if(error)
+                break;
+            if(!collect_owners(&src, source_owner)) {
+                error = "Source filesystem became inconsistent after deletion.";
+                break;
+            }
+        }
+        ++*completed;
+    }
+
+done:
+    if(source_write) {
+        bump_generation(source_port, source_slot);
+        ++*source_after_generation;
+    }
+    if(destination_write)
+        bump_generation(destination_port, destination_slot);
+    free(src.directory);
+    free(dst.directory);
+    free(image);
+    vmufs_mutex_unlock();
+
+    if(error) {
+        snprintf(message, message_size, "%u/%u complete. %s", (unsigned)*completed, (unsigned)count, error);
+        return false;
+    }
+    const char *verb = operation == TARGET_COPY ? "Copied" : operation == TARGET_MOVE ? "Moved" : "Deleted";
+    snprintf(message, message_size, "%s %u file%s.", verb, (unsigned)*completed, *completed == 1 ? "" : "s");
     return true;
 }

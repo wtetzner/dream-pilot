@@ -7,10 +7,11 @@ mod games;
 mod gui;
 mod menu_image;
 mod serial;
+mod timezone;
 
 use clap::builder::{NonEmptyStringValueParser, OsStringValueParser, TypedValueParser};
 use clap::error::ErrorKind;
-use clap::{Args, CommandFactory, Parser, Subcommand};
+use clap::{Args, CommandFactory, Parser, Subcommand, ValueEnum};
 use std::ffi::{OsStr, OsString};
 use std::fmt;
 use std::fs::File;
@@ -58,6 +59,12 @@ struct ConnectionOptions {
     /// Discovery and transfer network port.
     #[arg(long, default_value_t = DEFAULT_PORT, value_parser = clap::value_parser!(u16).range(1..))]
     port: u16,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+enum CheckpointSetting {
+    On,
+    Off,
 }
 
 #[derive(Debug, Subcommand)]
@@ -126,6 +133,29 @@ enum Transfer {
         #[command(subcommand)]
         command: games::Command,
     },
+    /// View or select the Dreamcast clock's named time zone or UTC offset.
+    Timezone {
+        #[command(flatten)]
+        connection: ConnectionOptions,
+
+        /// List supported time zones locally, without connecting to the receiver.
+        #[arg(long, conflicts_with = "zone")]
+        list: bool,
+
+        /// IANA time zone (America/New_York) or UTC offset (+05:30 or -- -08:00).
+        /// Omit to show the selected zone.
+        #[arg(value_name = "ZONE", value_parser = timezone::parse_zone, allow_negative_numbers = true)]
+        zone: Option<String>,
+    },
+    /// View or change whether clock synchronization refreshes the BIOS clock checkpoint.
+    Checkpoint {
+        #[command(flatten)]
+        connection: ConnectionOptions,
+
+        /// Enable or disable checkpoint updates. Omit to show the current setting.
+        #[arg(value_name = "SETTING")]
+        setting: Option<CheckpointSetting>,
+    },
 }
 
 impl Cli {
@@ -136,7 +166,12 @@ impl Cli {
             }
             Transfer::Push { files, .. } => ("push", validate_unique_slots(files)),
             Transfer::Pull { files, .. } => ("pull", validate_unique_slots(files)),
-            Transfer::List { .. } | Transfer::Games { .. } => return Ok(self.transfer),
+            Transfer::List { .. }
+            | Transfer::Games { .. }
+            | Transfer::Timezone { .. }
+            | Transfer::Checkpoint { .. } => {
+                return Ok(self.transfer);
+            }
         };
         result.map_err(|message| {
             let mut parser = Self::command();
@@ -600,6 +635,35 @@ fn execute(transfer: &Transfer) -> Result<ExitCode, String> {
             games::execute(command, io::stdout().lock())?;
             Ok(ExitCode::SUCCESS)
         }
+        Transfer::Timezone {
+            connection,
+            list,
+            zone,
+        } => {
+            let mut output = io::stdout().lock();
+            if *list {
+                for name in timezone::names() {
+                    writeln!(output, "{name}").map_err(|error| error.to_string())?;
+                }
+            } else {
+                let mut receiver = connection::select(connection)?;
+                let name = timezone::receiver_zone(&mut receiver, zone.as_deref())?;
+                writeln!(output, "{name}").map_err(|error| error.to_string())?;
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        Transfer::Checkpoint {
+            connection,
+            setting,
+        } => {
+            let mut receiver = connection::select(connection)?;
+            let enabled = timezone::receiver_checkpoint(
+                &mut receiver,
+                setting.map(|value| value == CheckpointSetting::On),
+            )?;
+            println!("{}", if enabled { "on" } else { "off" });
+            Ok(ExitCode::SUCCESS)
+        }
     }
 }
 
@@ -649,6 +713,8 @@ mod tests {
             "pull",
             "list",
             "games",
+            "timezone",
+            "checkpoint",
         ] {
             assert!(help.contains(fragment), "{help}");
         }
@@ -657,6 +723,8 @@ mod tests {
             ("push", "<FILE.vms[:SLOT]>...", "--no-replace"),
             ("pull", "[OUTPUT.vms[:SLOT]]...", "--name-hex"),
             ("list", "[SLOT]", "--port"),
+            ("timezone", "[ZONE]", "--list"),
+            ("checkpoint", "[SETTING]", "on, off"),
         ] {
             let help = parse(&[command, "--help"]).unwrap_err();
             assert_eq!(help.kind(), ErrorKind::DisplayHelp);
@@ -670,6 +738,81 @@ mod tests {
             assert!(help.contains("--host <HOST>"), "{help}");
             assert!(help.contains("--serial <DEVICE>"), "{help}");
         }
+    }
+
+    #[test]
+    fn parses_timezone_options() {
+        assert!(matches!(
+            parse(&["timezone"]).unwrap(),
+            Transfer::Timezone {
+                zone: None,
+                list: false,
+                ..
+            }
+        ));
+        assert!(matches!(
+            parse(&["timezone", "--list"]).unwrap(),
+            Transfer::Timezone {
+                zone: None,
+                list: true,
+                ..
+            }
+        ));
+        let Transfer::Timezone {
+            connection,
+            zone,
+            list,
+        } = parse(&["timezone", "--serial", "COM3", "Asia/Tokyo"]).unwrap()
+        else {
+            panic!("expected timezone")
+        };
+        assert_eq!(connection.serial.as_deref(), Some("COM3"));
+        assert_eq!(zone.as_deref(), Some("Asia/Tokyo"));
+        assert!(!list);
+        for (args, expected) in [
+            (&["timezone", "+05:30"][..], "UTC+05:30"),
+            (&["timezone", "--", "-8"][..], "UTC-08:00"),
+            (&["timezone", "-8"][..], "UTC-08:00"),
+            (
+                &["timezone", "UTC-08:00", "--host", "dc.local"][..],
+                "UTC-08:00",
+            ),
+            (
+                &["timezone", "--host", "dc.local", "--", "-08:17"][..],
+                "UTC-08:17",
+            ),
+        ] {
+            let Transfer::Timezone { zone, .. } = parse(args).unwrap() else {
+                panic!("expected timezone")
+            };
+            assert_eq!(zone.as_deref(), Some(expected));
+        }
+        assert!(parse(&["timezone", "+14:01"]).is_err());
+        assert!(parse(&["timezone", "--list", "UTC"]).is_err());
+        assert!(parse(&["timezone", "Unknown/City"]).is_err());
+    }
+
+    #[test]
+    fn parses_checkpoint_options() {
+        assert!(matches!(
+            parse(&["checkpoint"]).unwrap(),
+            Transfer::Checkpoint { setting: None, .. }
+        ));
+        for (value, expected) in [
+            ("on", CheckpointSetting::On),
+            ("off", CheckpointSetting::Off),
+        ] {
+            let Transfer::Checkpoint {
+                connection,
+                setting,
+            } = parse(&["checkpoint", "--host", "dc.local", value]).unwrap()
+            else {
+                panic!("expected checkpoint");
+            };
+            assert_eq!(connection.host.as_deref(), Some("dc.local"));
+            assert_eq!(setting, Some(expected));
+        }
+        assert!(parse(&["checkpoint", "yes"]).is_err());
     }
 
     #[test]

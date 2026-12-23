@@ -29,6 +29,8 @@
 #include "gdemu.h"
 #include "disc_boot.h"
 #include "receiver_ui.h"
+#include "receiver_clock.h"
+#include "receiver_timezones.h"
 
 KOS_INIT_FLAGS(INIT_DEFAULT | INIT_NET | INIT_QUIET);
 
@@ -78,6 +80,19 @@ static mutex_t request_lock = MUTEX_INITIALIZER;
 static unsigned active_requests;
 static unsigned launch_slot;
 static bool launch_pending;
+static bool local_vmu_pending, local_vmu_finished;
+
+/* The UI owns its selection. A worker gets a separate immutable request and
+   publishes its results before the main thread changes the UI. */
+static struct {
+    struct receiver_ui_event event;
+    struct target_file files[TARGET_MAX_FILES];
+    size_t count;
+    struct target_catalog catalog;
+    struct target_file_details details;
+    bool success, has_catalog;
+    char message[128];
+} local_vmu;
 static char last_status[128] = "Starting receiver";
 static uint8_t receiver_id[RECEIVER_ID_SIZE];
 
@@ -518,7 +533,7 @@ static const char *reserve_launch(unsigned slot, bool remote) {
     }
 
     mutex_lock(&request_lock);
-    if(launch_slot || active_requests != (unsigned)remote) {
+    if(launch_slot || local_vmu_pending || active_requests != (unsigned)remote) {
         mutex_unlock(&request_lock);
         return "Another transfer is in progress. Retry when it finishes.";
     }
@@ -590,9 +605,117 @@ static void handle_game_launch(struct connection *connection, uint64_t deadline)
     finish_launch(reply(connection, true, message));
 }
 
+static bool select_timezone(size_t zone, char *message, size_t message_size) {
+    const char *name = receiver_zone_name(zone);
+    if(!name) {
+        snprintf(message, message_size, "Unknown time zone.");
+        set_status(message);
+        return false;
+    }
+    enum receiver_settings_status result = receiver_clock_select_zone(zone);
+    if(result == RECEIVER_SETTINGS_OK)
+        snprintf(message, message_size, "Saved time zone %s.", name);
+    else
+        snprintf(message, message_size, "Time zone %s applied for this session. %s",
+                 name, receiver_settings_error(result));
+    set_status(message);
+    return result == RECEIVER_SETTINGS_OK;
+}
+
+static bool select_checkpoint(bool enabled, char *message, size_t message_size) {
+    enum receiver_settings_status result = receiver_clock_set_checkpoint(enabled);
+    if(result == RECEIVER_SETTINGS_OK)
+        snprintf(message, message_size, "Clock checkpoint updates %s and saved.",
+                 enabled ? "enabled" : "disabled");
+    else
+        snprintf(message, message_size, "Clock checkpoint updates %s for this session. %s",
+                 enabled ? "enabled" : "disabled", receiver_settings_error(result));
+    set_status(message);
+    return result == RECEIVER_SETTINGS_OK;
+}
+
+static void handle_checkpoint_request(struct connection *connection, uint8_t header[HEADER_SIZE],
+                                      uint64_t deadline) {
+    const uint8_t padding[HEADER_SIZE - 5] = {0};
+    if(!receive_exact(connection, header + REQUEST_TAG_SIZE, HEADER_SIZE - REQUEST_TAG_SIZE, deadline) ||
+       header[4] > 2 || memcmp(header + 5, padding, sizeof(padding)) ||
+       (connection->serial && connection->serial->remaining)) {
+        reply(connection, false, "Invalid or incomplete clock checkpoint request.");
+        return;
+    }
+    if(header[4]) {
+        char message[128];
+        if(!select_checkpoint(header[4] == 2, message, sizeof(message))) {
+            reply(connection, false, message);
+            return;
+        }
+    }
+    reply(connection, true, receiver_clock_checkpoint_enabled() ? "on" : "off");
+}
+
+static void handle_timezone_request(struct connection *connection, uint8_t header[HEADER_SIZE],
+                                    uint64_t deadline) {
+    /* Pad shorter requests to the original upload header size so older
+       receivers can reject them without waiting for additional bytes. */
+    if(!receive_exact(connection, header + REQUEST_TAG_SIZE, HEADER_SIZE - REQUEST_TAG_SIZE, deadline)) {
+        reply(connection, false, "Incomplete time zone request.");
+        return;
+    }
+    size_t length = header[4];
+    char name[64];
+    if(length >= sizeof(name)) {
+        reply(connection, false, "Time zone name is too long.");
+        return;
+    }
+    size_t initial = HEADER_SIZE - 5;
+    if(length > initial) {
+        memcpy(name, header + 5, initial);
+        if(!receive_exact(connection, (uint8_t *)name + initial, length - initial, deadline)) {
+            reply(connection, false, "Incomplete time zone name.");
+            return;
+        }
+    } else {
+        memcpy(name, header + 5, length);
+        for(size_t i = length; i < initial; ++i) {
+            if(header[5 + i]) {
+                reply(connection, false, "Invalid time zone request padding.");
+                return;
+            }
+        }
+    }
+    if(connection->serial && connection->serial->remaining) {
+        reply(connection, false, "Unexpected bytes after time zone request.");
+        return;
+    }
+    name[length] = '\0';
+    size_t zone;
+    if(length) {
+        if(strlen(name) != length || !receiver_zone_find(name, &zone)) {
+            reply(connection, false, "Unknown time zone. Use an IANA zone name.");
+            return;
+        }
+        char message[128];
+        if(!select_timezone(zone, message, sizeof(message))) {
+            reply(connection, false, message);
+            return;
+        }
+    }
+    else
+        zone = receiver_clock_zone();
+    reply(connection, true, receiver_zone_name(zone));
+}
+
 static void handle_request_body(struct connection *connection, uint8_t header[HEADER_SIZE],
                                 uint64_t started) {
     uint64_t deadline = started + TRANSFER_MS;
+    if(!memcmp(header, "CPNT", REQUEST_TAG_SIZE)) {
+        handle_checkpoint_request(connection, header, deadline);
+        return;
+    }
+    if(!memcmp(header, "TZON", REQUEST_TAG_SIZE)) {
+        handle_timezone_request(connection, header, deadline);
+        return;
+    }
     if(!memcmp(header, "GDM2", REQUEST_TAG_SIZE)) {
         /* Older receivers interpret unknown tags as uploads. Padding the
            request to that header's length lets them reject it immediately,
@@ -645,9 +768,11 @@ static void handle_request(struct connection *connection) {
         return;
     }
     mutex_lock(&request_lock);
-    if(launch_slot) {
+    if(launch_slot || local_vmu_pending) {
+        const char *message = launch_slot ? "A game launch is in progress."
+                                          : "A local VMU operation is in progress. Retry shortly.";
         mutex_unlock(&request_lock);
-        reply(connection, false, "A game launch is in progress.");
+        reply(connection, false, message);
         return;
     }
     ++active_requests;
@@ -882,6 +1007,99 @@ static void *serve(void *mode) {
     }
 }
 
+static void *run_local_vmu(void *arg) {
+    (void)arg;
+    const struct receiver_ui_event *event = &local_vmu.event;
+    unsigned port = event->slot / 2, slot = event->slot % 2 + 1;
+
+    mutex_lock(&io_lock);
+    if(event->action == UI_ACTION_VMU_OPEN) {
+        local_vmu.success = target_catalog_read(port, slot, event->source_generation,
+            &local_vmu.catalog, local_vmu.message, sizeof(local_vmu.message));
+        local_vmu.has_catalog = local_vmu.success;
+    }
+    else if(event->action == UI_ACTION_VMU_DETAILS) {
+        local_vmu.success = target_details_read(port, slot, event->source_generation,
+            &local_vmu.files[0], &local_vmu.details, local_vmu.message, sizeof(local_vmu.message));
+    }
+    else {
+        unsigned destination_port = event->destination / 2;
+        unsigned destination_slot = event->destination % 2 + 1;
+        unsigned source_generation = event->source_generation;
+        size_t completed;
+        local_vmu.success = target_manage(port, slot, event->source_generation,
+            destination_port, destination_slot, event->destination_generation,
+            event->operation, local_vmu.files, local_vmu.count, event->replace,
+            &completed, &source_generation, local_vmu.message, sizeof(local_vmu.message));
+        /* Keep the result of the operation visible even if refreshing the
+           directory fails. Never refresh a different VMU after a hot swap. */
+        char refresh_message[128];
+        local_vmu.has_catalog = target_catalog_read(port, slot, source_generation,
+            &local_vmu.catalog, refresh_message, sizeof(refresh_message));
+    }
+    mutex_unlock(&io_lock);
+
+    mutex_lock(&request_lock);
+    set_status(local_vmu.message);
+    local_vmu_finished = true;
+    mutex_unlock(&request_lock);
+    return NULL;
+}
+
+static void complete_local_vmu(struct receiver_ui *ui) {
+    mutex_lock(&request_lock);
+    if(local_vmu_finished) {
+        receiver_ui_vmu_complete(ui, local_vmu.event.action, local_vmu.success,
+            local_vmu.has_catalog ? &local_vmu.catalog : NULL,
+            local_vmu.event.action == UI_ACTION_VMU_DETAILS && local_vmu.success ? &local_vmu.details : NULL,
+            local_vmu.message);
+        local_vmu_finished = false;
+        local_vmu_pending = false;
+    }
+    mutex_unlock(&request_lock);
+}
+
+static void start_local_vmu(struct receiver_ui *ui, struct receiver_ui_event event) {
+    mutex_lock(&request_lock);
+    if(launch_slot || local_vmu_pending || active_requests) {
+        mutex_unlock(&request_lock);
+        receiver_ui_vmu_complete(ui, event.action, false,
+            event.action == UI_ACTION_VMU_MANAGE ? &ui->vmu_catalog : NULL, NULL,
+            "Another operation is in progress. Retry shortly.");
+        return;
+    }
+    memset(&local_vmu, 0, sizeof(local_vmu));
+    local_vmu.event = event;
+    if(event.action == UI_ACTION_VMU_DETAILS)
+        local_vmu.files[0] = ui->vmu_catalog.files[event.file_index];
+    else if(event.action == UI_ACTION_VMU_MANAGE)
+        local_vmu.count = receiver_ui_vmu_files(ui, local_vmu.files);
+    local_vmu_pending = true;
+    const char *status = "Reading VMU directory...";
+    if(event.action == UI_ACTION_VMU_DETAILS)
+        status = "Reading VMU file details...";
+    else if(event.action == UI_ACTION_VMU_MANAGE) {
+        if(event.operation == TARGET_COPY)
+            status = "Copying VMU files...";
+        else if(event.operation == TARGET_MOVE)
+            status = "Moving VMU files...";
+        else
+            status = "Deleting VMU files...";
+    }
+    set_status(status);
+    mutex_unlock(&request_lock);
+
+    if(!thd_create(true, run_local_vmu, NULL)) {
+        mutex_lock(&request_lock);
+        local_vmu_pending = false;
+        mutex_unlock(&request_lock);
+        receiver_ui_vmu_complete(ui, event.action, false,
+            event.action == UI_ACTION_VMU_MANAGE ? &ui->vmu_catalog : NULL, NULL,
+            "Could not start VMU operation. Retry.");
+        set_status("Could not start VMU operation. Retry.");
+    }
+}
+
 static void scan_changed_slot(struct slot_view slots[4][2], unsigned *cursor) {
     if(mutex_trylock(&io_lock) != 0)
         return;
@@ -908,8 +1126,13 @@ static void build_ui_snapshot(struct receiver_ui_snapshot *snapshot,
     memset(snapshot, 0, sizeof(*snapshot));
     for(unsigned port = 0; port < 4; ++port) {
         for(unsigned slot = 0; slot < 2; ++slot) {
-            snapshot->slots[port][slot].scanned = slots[port][slot].scanned;
-            snapshot->slots[port][slot].info = slots[port][slot].info;
+            const struct slot_view *view = &slots[port][slot];
+            /* Do not let cached slot data authorize a request on a card
+               which was changed after its most recent scan. */
+            unsigned generation = target_generation(port, slot + 1);
+            snapshot->slots[port][slot].scanned = view->scanned && view->generation == generation;
+            snapshot->slots[port][slot].info = view->info;
+            snapshot->slots[port][slot].info.generation = generation;
         }
     }
     snapshot->ethernet = ethernet;
@@ -918,14 +1141,15 @@ static void build_ui_snapshot(struct receiver_ui_snapshot *snapshot,
     snapshot->serial = serial;
     snapshot->serial_in_use = dcload_type == DCLOAD_TYPE_SER;
     mutex_lock(&request_lock);
-    snapshot->busy = launch_slot != 0 || active_requests != 0;
+    snapshot->busy = launch_slot != 0 || local_vmu_pending || active_requests != 0;
     snapshot->launch_slot = launch_slot;
     snapshot->launch_ready = launch_pending;
+    bool spinning = launch_slot != 0 || local_vmu_pending;
     mutex_lock(&status_lock);
     snprintf(snapshot->status, sizeof(snapshot->status), "%s", last_status);
     mutex_unlock(&status_lock);
     mutex_unlock(&request_lock);
-    if(snapshot->launch_slot)
+    if(spinning)
         snapshot->launch_spinner_phase = (unsigned)((timer_ms_gettime64() / 80) % RECEIVER_UI_SPINNER_STEPS);
     snapshot->modem_connected = modem && modem_is_connected();
 
@@ -937,6 +1161,9 @@ static void build_ui_snapshot(struct receiver_ui_snapshot *snapshot,
 
     if(!snapshot->launch_slot && modem && snapshot->has_address && !snapshot->modem_connected)
         snprintf(snapshot->status, sizeof(snapshot->status), "Modem disconnected. Restart to redial.");
+    receiver_clock_read(snapshot->clock, &snapshot->timezone, &snapshot->clock_status,
+                        &snapshot->timezone_saved, &snapshot->checkpoint_enabled,
+                        &snapshot->checkpoint_saved, &snapshot->checkpoint_status);
 }
 
 static unsigned controller_buttons(void) {
@@ -977,6 +1204,8 @@ int main(void) {
     dbgio_disable();
     vid_set_mode(DM_640x480 | DM_MULTIBUFFER, PM_RGB565);
     target_init();
+    receiver_ui_draw_startup("Loading settings...");
+    receiver_clock_init();
     receiver_ui_draw_startup("Checking GDEMU...");
     gdemu_init();
     receiver_ui_draw_startup("Starting receiver...");
@@ -1008,10 +1237,11 @@ int main(void) {
     receiver_ui_init(&ui, gdemu_available(), gdemu_native_catalog(), waiting_to_dial);
     struct receiver_ui_snapshot snapshot;
     for(;;) {
+        complete_local_vmu(&ui);
         mutex_lock(&request_lock);
         bool ready_to_launch = launch_pending && active_requests == 0;
         bool launch_in_progress = launch_slot != 0;
-        bool busy = launch_in_progress || active_requests != 0;
+        bool busy = launch_in_progress || local_vmu_pending || active_requests != 0;
         mutex_unlock(&request_lock);
         if(ready_to_launch) {
             build_ui_snapshot(&snapshot, slots, ethernet, modem, waiting_to_dial, serial);
@@ -1021,9 +1251,18 @@ int main(void) {
             disc_boot_execute();
         }
 
+        /* The clock worker runs independently of transfers. Serialize the
+           hardware RTC update with VMU operations that stamp new files. */
+        bool network_ready = has_ipv4(net_default_dev) && (!modem || modem_is_connected());
+        bool clock_write = !busy && mutex_trylock(&io_lock) == 0;
+        receiver_clock_tick(network_ready, clock_write);
+        if(clock_write)
+            mutex_unlock(&io_lock);
+
+        build_ui_snapshot(&snapshot, slots, ethernet, modem, waiting_to_dial, serial);
         struct receiver_ui_event event = receiver_ui_update(
             &ui, controller_buttons(), timer_ms_gettime64(), waiting_to_dial, busy,
-            launch_in_progress);
+            launch_in_progress, &snapshot);
         if(event.action == UI_ACTION_LAUNCH) {
             const char *error = reserve_launch(event.slot, false);
             if(error)
@@ -1036,6 +1275,17 @@ int main(void) {
                     cancel_launch("Could not start disc preparation. Retry.");
             }
         }
+        else if(event.action == UI_ACTION_VMU_OPEN || event.action == UI_ACTION_VMU_DETAILS ||
+                event.action == UI_ACTION_VMU_MANAGE)
+            start_local_vmu(&ui, event);
+        else if(event.action == UI_ACTION_TIMEZONE) {
+            char message[128];
+            select_timezone(event.slot, message, sizeof(message));
+        }
+        else if(event.action == UI_ACTION_CHECKPOINT) {
+            char message[128];
+            select_checkpoint(event.slot != 0, message, sizeof(message));
+        }
         else if(event.action == UI_ACTION_DIAL && waiting_to_dial) {
             waiting_to_dial = false;
             if(!thd_create(true, serve, (void *)(uintptr_t)modem))
@@ -1043,13 +1293,16 @@ int main(void) {
         }
 
         mutex_lock(&request_lock);
-        launch_in_progress = launch_slot != 0;
+        bool scan_allowed = launch_slot == 0 && !local_vmu_pending;
         mutex_unlock(&request_lock);
-        if(!launch_in_progress)
+        if(scan_allowed)
             scan_changed_slot(slots, &cursor);
 
         build_ui_snapshot(&snapshot, slots, ethernet, modem, waiting_to_dial, serial);
         receiver_ui_draw(&ui, &snapshot);
-        thd_sleep(30);
+        /* Poll rapidly enough to display icons with the shortest VMS frame
+           delay. The renderer still waits for vblank before presenting. */
+        bool animated_preview = ui.vmu_view == UI_VMU_DETAILS && receiver_ui_icon_animating(&ui);
+        thd_sleep(animated_preview ? 8 : 30);
     }
 }

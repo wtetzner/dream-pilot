@@ -80,11 +80,12 @@ fi
 mkdir -p "$KOS_BASE/addons/lib/$KOS_ARCH"
 "$make_command" -C "$KOS_BASE/addons/libppp"
 
-for unit in transfer vmu_target gdemu gdrom_command disc_boot receiver_ui receiver_ui_render receiver_font; do
+for unit in transfer vmu_target gdemu gdrom_command disc_boot receiver_ui receiver_ui_render receiver_font receiver_clock receiver_ntp receiver_timezones receiver_settings; do
     kos-cc -std=gnu17 -Wextra -Werror -c "$root/$unit.c" -o "$build/$unit.o"
 done
 kos-cc -o "$build/dream-pilot.elf" "$build/transfer.o" "$build/vmu_target.o" "$build/gdemu.o" "$build/gdrom_command.o" "$build/disc_boot.o" \
-    "$build/receiver_ui.o" "$build/receiver_ui_render.o" "$build/receiver_font.o" -lppp
+    "$build/receiver_ui.o" "$build/receiver_ui_render.o" "$build/receiver_font.o" \
+    "$build/receiver_clock.o" "$build/receiver_ntp.o" "$build/receiver_timezones.o" "$build/receiver_settings.o" -lppp
 kos-objcopy -O binary "$build/dream-pilot.elf" "$build/dream-pilot.bin"
 "$KOS_BASE/utils/scramble/scramble" "$build/dream-pilot.bin" "$build/1ST_READ.BIN"
 printf 'Built %s\n' "$build/dream-pilot.elf"

@@ -2,7 +2,7 @@ use crate::{
     card::Card,
     connection::Endpoint,
     desktop::{self, DesktopFile, DesktopGame},
-    Slot, DEFAULT_PORT,
+    timezone, Slot, DEFAULT_PORT,
 };
 use iced::{
     alignment, border, color,
@@ -106,6 +106,7 @@ fn muted_text(theme: &Theme) -> text::Style {
 enum Page {
     Vmu,
     Games,
+    TimeZone,
     Card,
 }
 
@@ -184,6 +185,12 @@ enum Outcome {
     Slots(Vec<Slot>),
     Files(Vec<DesktopFile>),
     Games(Vec<DesktopGame>),
+    TimeZone {
+        name: String,
+        applied: bool,
+        checkpoint: Option<bool>,
+    },
+    Checkpoint(bool),
     Uploaded {
         message: String,
         remaining: Vec<Upload>,
@@ -230,6 +237,13 @@ enum Message {
     RemoteFilter(GameFilter),
     RemoteSlot(String),
     RequestLaunch,
+    RefreshTimeZone,
+    TimeZoneSearch(String),
+    ChooseTimeZone(String),
+    ApplyTimeZone,
+    TimeZoneOffset(String),
+    ApplyTimeZoneOffset,
+    SetCheckpoint(bool),
     BrowseCard,
     CardChosen(Option<PathBuf>),
     ImportGames,
@@ -273,6 +287,11 @@ struct App {
     remote_search: String,
     remote_filter: GameFilter,
     remote_slot: String,
+    receiver_timezone: Option<String>,
+    receiver_checkpoint: Option<bool>,
+    timezone_choice: Option<String>,
+    timezone_search: String,
+    timezone_offset: String,
     card: Option<Card>,
     card_game: Option<usize>,
     card_search: String,
@@ -312,6 +331,11 @@ impl App {
             remote_search: String::new(),
             remote_filter: GameFilter::All,
             remote_slot: String::new(),
+            receiver_timezone: None,
+            receiver_checkpoint: None,
+            timezone_choice: None,
+            timezone_search: String::new(),
+            timezone_offset: String::new(),
             card: None,
             card_game: None,
             card_search: String::new(),
@@ -389,13 +413,60 @@ impl App {
         self.selected_files.clear();
         self.batch_slots.clear();
         self.remote_games.clear();
+        self.receiver_timezone = None;
+        self.receiver_checkpoint = None;
+        self.timezone_choice = None;
+        self.timezone_offset.clear();
         for upload in &mut self.uploads {
             upload.slot = None;
         }
-        if self.page == Page::Games {
-            self.refresh_games()
+        match self.page {
+            Page::Games => self.refresh_games(),
+            Page::TimeZone => self.refresh_timezone(),
+            _ => self.refresh_slots(),
+        }
+    }
+
+    fn refresh_timezone(&mut self) -> Task<Message> {
+        if let Some(mut endpoint) = self.endpoint.clone() {
+            self.work("Reading the Dreamcast clock settings…", move || {
+                let name = timezone::receiver_zone(&mut endpoint, None)?;
+                let checkpoint = timezone::receiver_checkpoint(&mut endpoint, None).ok();
+                Ok(Outcome::TimeZone {
+                    name,
+                    applied: false,
+                    checkpoint,
+                })
+            })
         } else {
-            self.refresh_slots()
+            Task::none()
+        }
+    }
+
+    fn apply_timezone(&mut self, name: String) -> Task<Message> {
+        if let Some(mut endpoint) = self.endpoint.clone() {
+            self.work("Setting the Dreamcast time zone…", move || {
+                let name = timezone::receiver_zone(&mut endpoint, Some(&name))?;
+                let checkpoint = timezone::receiver_checkpoint(&mut endpoint, None).ok();
+                Ok(Outcome::TimeZone {
+                    name,
+                    applied: true,
+                    checkpoint,
+                })
+            })
+        } else {
+            Task::none()
+        }
+    }
+
+    fn set_checkpoint(&mut self, enabled: bool) -> Task<Message> {
+        if let Some(mut endpoint) = self.endpoint.clone() {
+            self.receiver_checkpoint = None;
+            self.work("Setting BIOS clock checkpoint updates…", move || {
+                timezone::receiver_checkpoint(&mut endpoint, Some(enabled)).map(Outcome::Checkpoint)
+            })
+        } else {
+            Task::none()
         }
     }
 
@@ -483,6 +554,7 @@ impl App {
                     match page {
                         Page::Vmu if self.slots.is_empty() => return self.refresh_slots(),
                         Page::Games if self.remote_games.is_empty() => return self.refresh_games(),
+                        Page::TimeZone => return self.refresh_timezone(),
                         _ => {}
                     }
                 }
@@ -510,6 +582,20 @@ impl App {
                 Ok(endpoint) => return self.connect(endpoint),
                 Err(error) => self.status(error, true),
             },
+            Message::RefreshTimeZone => return self.refresh_timezone(),
+            Message::TimeZoneSearch(search) => self.timezone_search = search,
+            Message::ChooseTimeZone(zone) => self.timezone_choice = Some(zone),
+            Message::ApplyTimeZone => {
+                if let Some(name) = self.timezone_choice.clone() {
+                    return self.apply_timezone(name);
+                }
+            }
+            Message::TimeZoneOffset(value) => self.timezone_offset = value,
+            Message::ApplyTimeZoneOffset => match timezone::parse_offset(&self.timezone_offset) {
+                Ok(name) => return self.apply_timezone(name),
+                Err(error) => self.status(error, true),
+            },
+            Message::SetCheckpoint(enabled) => return self.set_checkpoint(enabled),
             Message::RefreshSlots => return self.refresh_slots(),
             Message::Slot(slot) => {
                 self.slot = Some(slot);
@@ -946,6 +1032,37 @@ impl App {
                             false,
                         );
                     }
+                    Ok(Outcome::TimeZone {
+                        name,
+                        applied,
+                        checkpoint,
+                    }) => {
+                        self.receiver_checkpoint = checkpoint;
+                        self.timezone_choice = timezone::names()
+                            .find(|zone| *zone == name)
+                            .map(str::to_owned);
+                        self.timezone_offset = timezone::parse_offset(&name).unwrap_or_default();
+                        self.status(
+                            if applied {
+                                format!("Set the Dreamcast time zone to {name}.")
+                            } else {
+                                format!("Dreamcast time zone: {name}.")
+                            },
+                            false,
+                        );
+                        self.receiver_timezone = Some(name);
+                    }
+                    Ok(Outcome::Checkpoint(enabled)) => {
+                        self.receiver_checkpoint = Some(enabled);
+                        self.status(
+                            if enabled {
+                                "BIOS clock checkpoint updates enabled."
+                            } else {
+                                "BIOS clock checkpoint updates disabled."
+                            },
+                            false,
+                        );
+                    }
                     Ok(Outcome::Uploaded {
                         message,
                         remaining,
@@ -1018,6 +1135,7 @@ impl App {
         let content = match self.page {
             Page::Vmu => self.vmu_page(),
             Page::Games => self.games_page(),
+            Page::TimeZone => self.timezone_page(),
             Page::Card => self.card_page(),
         };
         let failed = self.failed;
@@ -1092,6 +1210,7 @@ impl App {
                 text("CONNECTED CONSOLE").size(11).style(muted_text),
                 nav("VMU files", Page::Vmu),
                 nav("Dreamcast games", Page::Games),
+                nav("Clock", Page::TimeZone),
                 iced::widget::space::vertical().height(12),
                 text("SD CARD").size(11).style(muted_text),
                 nav("Manage GDEMU", Page::Card),
@@ -1164,6 +1283,120 @@ impl App {
             .spacing(8)
             .align_y(alignment::Vertical::Center),
         )
+        .into()
+    }
+
+    fn timezone_page(&self) -> Element<'_, Message> {
+        let ready = self.ready();
+        let connected = self.endpoint.is_some();
+        let mut zones = Column::new().spacing(3);
+        let valid_offset = timezone::parse_offset(&self.timezone_offset).is_ok();
+        let mut visible = 0;
+        for name in
+            timezone::names().filter(|zone| timezone::matches_search(zone, &self.timezone_search))
+        {
+            visible += 1;
+            let selected = self.timezone_choice.as_deref() == Some(name);
+            zones = zones.push(
+                control(
+                    name,
+                    Message::ChooseTimeZone(name.to_owned()),
+                    ready && connected,
+                )
+                .style(if selected {
+                    button::primary
+                } else {
+                    button::text
+                })
+                .width(Length::Fill)
+                .padding([7, 10]),
+            );
+        }
+        if visible == 0 {
+            zones = zones.push(
+                text("No time zones match your search.")
+                    .size(14)
+                    .style(muted_text),
+            );
+        }
+        column![
+            heading(
+                "Clock settings",
+                "Select a time zone and manage BIOS clock checkpoint updates."
+            ),
+            self.connection_panel(),
+            panel(
+                column![
+                    row![
+                        text("Current time zone").size(14).style(muted_text),
+                        text(self.receiver_timezone.as_deref().unwrap_or("Unknown")).size(16),
+                        iced::widget::space::horizontal().width(Length::Fill),
+                        control("Refresh", Message::RefreshTimeZone, ready && connected)
+                            .style(button::secondary),
+                    ]
+                    .spacing(12)
+                    .align_y(alignment::Vertical::Center),
+                    text_input("Search time zones", &self.timezone_search)
+                        .on_input(Message::TimeZoneSearch),
+                    scrollable(zones).height(Length::Fill),
+                    row![
+                        text(
+                            self.timezone_choice
+                                .as_deref()
+                                .unwrap_or("Select a time zone")
+                        )
+                        .size(14)
+                        .width(Length::Fill),
+                        control(
+                            "Apply",
+                            Message::ApplyTimeZone,
+                            ready && connected && self.timezone_choice.is_some()
+                        )
+                    ]
+                    .spacing(12)
+                    .align_y(alignment::Vertical::Center),
+                    row![
+                        text("Fixed UTC offset").size(14),
+                        text_input("+05:30", &self.timezone_offset)
+                            .on_input(Message::TimeZoneOffset)
+                            .width(140),
+                        text("−12:00 to +14:00").size(13).style(muted_text),
+                        iced::widget::space::horizontal().width(Length::Fill),
+                        control(
+                            "Apply offset",
+                            Message::ApplyTimeZoneOffset,
+                            ready && connected && valid_offset
+                        ),
+                    ]
+                    .spacing(12)
+                    .align_y(alignment::Vertical::Center),
+                    row![
+                        text("Refresh BIOS clock checkpoint after sync").size(14),
+                        iced::widget::space::horizontal().width(Length::Fill),
+                        text(if self.receiver_checkpoint == Some(true) {
+                            "On"
+                        } else if self.receiver_checkpoint == Some(false) {
+                            "Off"
+                        } else {
+                            "Unknown"
+                        })
+                        .style(muted_text)
+                        .size(14),
+                        control("Enable", Message::SetCheckpoint(true), ready && connected)
+                            .style(button::secondary),
+                        control("Disable", Message::SetCheckpoint(false), ready && connected)
+                            .style(button::secondary),
+                    ]
+                    .spacing(12)
+                    .align_y(alignment::Vertical::Center),
+                ]
+                .spacing(12)
+                .height(Length::Fill),
+            )
+            .height(Length::Fill),
+        ]
+        .height(Length::Fill)
+        .spacing(12)
         .into()
     }
 
