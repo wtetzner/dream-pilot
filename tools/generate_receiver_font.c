@@ -1,7 +1,7 @@
 /* Regenerate the embedded font from Iced 0.14.0's FiraSans-Regular.ttf.
  * cc -O2 -o /tmp/generate_receiver_font tools/generate_receiver_font.c $(pkg-config --cflags --libs freetype2)
- * /tmp/generate_receiver_font /path/to/FiraSans-Regular.ttf > receiver_font_data.h
- * The font data remains under the SIL Open Font License (see receiver_font.LICENSE).
+ * /tmp/generate_receiver_font /path/to/FiraSans-Regular.ttf > dreamcast/src/receiver_font_data.h
+ * The font data remains under the SIL Open Font License (see dreamcast/src/receiver_font.LICENSE).
  */
 #include <ft2build.h>
 #include FT_FREETYPE_H

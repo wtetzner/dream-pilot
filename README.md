@@ -89,20 +89,26 @@ Use the port name assigned by your computer.
 | Linux | `./dream-pilot list --serial /dev/ttyUSB0 A1` |
 | Windows | `.\dream-pilot.exe list --serial COM3 A1` |
 
-### Clock and time zone
+### System settings and clock
 
-DreamPilot displays the Dreamcast's clock in the top-right corner. When an
-IPv4 connection becomes available, the receiver queries Cloudflare's public
-NTP service over UDP port 123. Failed requests retry after 5, 15, 30, 60,
-120, then 300 seconds, repeating at the last interval if needed. After a
-successful synchronization the receiver refreshes its time every six hours.
-Transfers and controller navigation remain available while it waits for NTP.
+DreamPilot displays the Dreamcast's clock in the top-right corner and puts
+console settings in the **System** tab.
+
+When **Clock sync** is set to **NTP** (the default) and an IPv4 connection
+becomes available, the receiver queries Cloudflare's public NTP service over
+UDP port 123. Failed requests retry after 5, 15, 30, 60, 120, then 300 seconds,
+repeating at the last interval if needed. After a successful synchronization
+the receiver refreshes its time every six hours. Transfers and controller
+navigation remain available while it waits for NTP. Switch **Clock sync** to
+**Manual** (or choose **Date & time** and apply a value) to set the Dreamcast's
+date and time offline without NTP overwriting it.
 
 The Dreamcast clock stores local time. DreamPilot defaults to UTC and includes
 named IANA time zones with daylight-saving transitions and fixed UTC offsets
-from UTC−12:00 through UTC+14:00, adjustable to the minute. On the receiver,
-open the **Connection** tab and press **X** to choose a region and city or a
-fixed offset. You can also use the **Clock** page in the desktop client. From the command line:
+from UTC−12:00 through UTC+14:00, adjustable to the minute. On the Dreamcast,
+open the **System** tab and select **Time zone** to choose a region and city
+or a fixed offset. You can also use the **Clock** page in the desktop client.
+From the command line:
 
 ```sh
 ./dream-pilot timezone --list
@@ -119,12 +125,12 @@ including seasonal offset changes for named zones. Fixed offsets stay
 constant year-round.
 
 By default, DreamPilot also refreshes the BIOS clock checkpoint in system
-flash after successfully setting the clock from NTP. This is the timestamp
+flash after setting the clock (via NTP or manually). This is the timestamp
 the BIOS uses to decide when to ask the user to set the clock. It is also
 refreshed when DreamPilot applies a new local time from a previous NTP sample.
-On the receiver, press **Y** in the **Connection** tab to enable or disable
-checkpoint updates. The desktop client's **Clock** page has the same
-setting. From the command line:
+On the Dreamcast, select **BIOS checkpoint** in the **System** tab to toggle
+between **On** and **Off**. The desktop client's **System** tab has the same
+controls. From the command line:
 
 ```sh
 ./dream-pilot checkpoint
@@ -132,21 +138,32 @@ setting. From the command line:
 ./dream-pilot checkpoint on
 ```
 
-DreamPilot saves the zone and checkpoint setting in its own entry in the
-Dreamcast's internal game-settings flash partition. It loads these preferences
-at startup, before NTP synchronization begins. Reselecting already saved
-preferences avoids additional flash writes. No VMU is required. If the
-settings partition is unavailable or full, changes apply for the current
+The **System** tab also lets you configure the Dreamcast's BIOS settings stored
+in system flash—**Language** (Japanese, English, German, French, Spanish,
+Italian), **Audio output** (Stereo or Mono), and **Auto start** (On or Off)—and
+provides **Exit to Dreamcast BIOS** (with confirmation) to return to the
+console's built-in menu.
+
+DreamPilot saves the clock sync mode, zone, and checkpoint preference in its
+own entry in the Dreamcast's internal game-settings flash partition. It loads
+these preferences at startup, before NTP synchronization begins. Reselecting
+already saved preferences avoids additional flash writes. No VMU is required.
+If the settings partition is unavailable or full, changes apply for the current
 session and the receiver reports the save failure.
 
-Each distinct checkpoint update appends a new BIOS system settings record
-with the updated timestamp and the rest of the existing record intact.
+Each distinct checkpoint or BIOS setting update appends a new BIOS system
+settings record with the rest of the existing record intact.
 The system settings partition has space for 254 records shared with other
-BIOS and network settings. The six-hour refresh interval uses up to four
-new records daily while DreamPilot runs continuously. DreamPilot does not erase or compact either partition.
-When flash cannot accept further updates, the clock still synchronizes and
-the receiver reports the checkpoint failure. A dead clock battery can still
-cause the BIOS to ask for the date and time before DreamPilot runs.
+BIOS and network settings. To preserve flash space while staying well inside
+the stock BIOS's ~30-day forward window, DreamPilot skips writing a new
+checkpoint when the clock is already at or ahead of the stored checkpoint by
+less than 14 days, and writes immediately if the clock moves behind the stored
+checkpoint (such as a daylight-saving fall-back or westward time-zone change)
+or advances by 14 days or more. DreamPilot does not erase or compact either
+partition. When flash cannot accept further updates, the clock still
+synchronizes and the receiver reports the checkpoint failure. A dead clock
+battery will still cause the stock BIOS to ask for the date and time before
+DreamPilot runs.
 
 [Dreamcast flash memory layout](https://mc.pp.se/dc/flashmem.html)
 
@@ -168,9 +185,31 @@ desktop entry and icon under `share/` for desktop integration. Install those
 files into your desktop's data directory and make `dream-pilot` available on
 `PATH` to use the launcher.
 
-Use **VMU files** to discover a Dreamcast, select its VMU slots, upload games or
-data, and download files. Use **Dreamcast games** to browse and launch games
-while the Dreamcast is running DreamPilot.
+The sidebar is organized into **SD Card** at the top (**Manage GDEMU**) and
+**Connected Console(s)** below it. Click **+ Connect Console** to open the
+connection dialog, pick from discovered LAN or USB serial Dreamcasts (excluding
+ones already connected), or enter a hostname/IP (such as a DreamPi address) or
+serial device manually. You can stay connected to multiple consoles at once and
+switch between them from the sidebar.
+
+Selecting a connected console opens a Dreamcast-style four-tab view on the right:
+
+- **Games:** Search, filter by favorites or collections, and launch games on the
+  console's GDEMU (or launch directly by slot number).
+- **VMUs:** View the 4×2 VMU slot grid (`A1`–`D2`) with each card's live icon
+  (custom `ICONDATA_VMS` or built-in BIOS icon), custom background color, free
+  block count, and animated installed game icon. Open any readable VMU to browse
+  files, inspect VMS headers/icons/eyecatches, upload or download `.vms` files,
+  format the card, customize its icon and color (including converting PNG, JPEG,
+  GIF, BMP, WebP, ICO, or PPM/PGM images into `ICONDATA_VMS`), delete files, or
+  copy/move files to another VMU on the same console or across to another
+  Dreamcast.
+- **Connection:** Inspect the console's network adapter/IP and serial port
+  status, refresh/reconnect, or disconnect the console from the sidebar.
+- **System:** Switch between NTP and Manual clock sync, set the date and time
+  manually (or sync directly from your computer's local clock), pick an IANA
+  time zone or fixed UTC offset, toggle the BIOS clock checkpoint, change BIOS
+  Language, Audio output, and Auto start, or exit to the Dreamcast BIOS.
 
 Use **Manage GDEMU** to prepare or manage a GDEMU card on your computer. Select
 the root of an existing FAT32-formatted card or an empty staging folder.
@@ -215,7 +254,7 @@ collections = ["Fighting", "Multiplayer"]
 ```
 
 On the Dreamcast, the native menu starts in the game browser. Use
-**L** and **R** or **Start** to switch between Games, VMUs, and Connection.
+**L** and **R** or **Start** to switch between Games, VMUs, Connection, and System.
 Navigate with the D-pad or analog stick. In Games, press **A** to launch,
 **X** to switch to Favorites (or back to All games when viewing Favorites),
 and **Y** to browse collections. Left and right move a page at a time.
@@ -225,13 +264,22 @@ a modem, press **A** on the Connection tab to dial DreamPi.
 
 ## Manage VMUs on the Dreamcast
 
-Switch to **VMUs** on the receiver and press **A** on a connected VMU to open
-its file list. The list shows the file names, types, block counts, modification
-dates, and available space on the card. Press **A** on a file for its VMS
-header descriptions, animated icon, and 72×56 eyecatch (when present), plus
-file actions. The eyecatch supports 16-bit direct color, a 256-color palette,
-and a 16-color palette. Press **X** in file details to inspect the other VMS
-header fields, including its icon palette, animation delay, eyecatch format,
+Switch to **VMUs** on the receiver to view all eight controller slots. Each
+readable VMU card displays its actual card icon (custom `ICONDATA_VMS` artwork
+or built-in Dreamcast BIOS icon shape) over its custom background color on the
+left, and displays the installed VMU game's icon (including animated multi-frame
+icons) on the right when a game is present. Each connected VMU's physical LCD
+screen also displays its `ICONDATA_VMS` monochrome icon, built-in BIOS icon
+shape, or a slot badge.
+
+Press **A** on a connected VMU to open its file list. The list shows the file
+names, types, block counts, modification dates, and available space on the card.
+Press **A** on a file for its VMS header descriptions, animated icon, and 72×56
+eyecatch (when present), plus file actions. `ICONDATA_VMS` files also show
+their description and custom icon. The eyecatch supports 16-bit direct color, a
+256-color palette, and a 16-color palette. Press **X** in file details to
+inspect the other VMS header fields, including its icon palette, animation
+delay, eyecatch format,
 stored CRC, declared data size, and reserved bytes. Icon frame delays use
 1/30-second units. [Sega VMU Tutorial, VMT-18](https://dreamcast.wiki/wiki/images/a/ab/VMU.pdf#page=38)
 
@@ -243,6 +291,11 @@ Press **B** to go back one level.
   then **Y** to open the actions for the marked files.
 - Choose **Copy all files** from the actions opened with **Y** to back up the
   contents of the VMU to another connected card.
+- On the VMU grid, press **Y** on any readable VMU to customize its built-in
+  BIOS icon shape (all 124 shapes with live preview), pick a preset or custom
+  RGBA background color, or remove an active `ICONDATA_VMS` custom icon.
+- On the VMU grid, press **X** on any connected VMU (including an unformatted
+  or unreadable card) and confirm to format it with a clean 200-block filesystem.
 
 The receiver shows available blocks on destination cards. By default, it
 rejects conflicting destination files (including an existing VMU game).
@@ -272,6 +325,22 @@ prompts you to select one. In a script, specify the host or serial port.
 Use `--port` to set the network port. It defaults to 17421. Network discovery
 uses UDP. Slot queries, file listings, and transfers use TCP. When calling
 Make, use `HOST` and `PORT` to set the network address and port.
+
+### Customize a VMU icon and color
+
+Use `icon` to inspect or change a VMU's built-in BIOS icon shape and background
+color, or convert any PNG, JPEG, GIF, BMP, WebP, ICO, or PPM/PGM image (or raw
+`ICONDATA_VMS` file) into a 16-color + monochrome LCD `ICONDATA_VMS` icon and
+push it to the VMU:
+
+```sh
+./dream-pilot icon A1
+./dream-pilot icon --list-shapes
+./dream-pilot icon --image logo.png --color '#1E78DC' A1
+./dream-pilot icon --image logo.png --lcd mono.png --description "Main VMU" A1
+./dream-pilot icon --shape cat --color dreamcast-orange --clear-custom A1
+./dream-pilot icon --color default A1
+```
 
 ### Upload a game or save
 
@@ -319,24 +388,60 @@ to occupied slots in A1, A2, B1, B2, C1, C2, D1, D2 order. Each path uses a
 different slot. `--no-replace` protects existing files across a push batch.
 The client reports collisions and continues with the remaining slots.
 
-### List and download files
+### List, inspect, manage, and format VMUs
 
 ```sh
 ./dream-pilot list A1
+./dream-pilot list --long A1
+./dream-pilot inspect --name 'USER SAVE' A1
 ./dream-pilot pull downloaded.vms:A1
 ./dream-pilot pull --name 'USER SAVE' backup.vms:A1
+./dream-pilot copy A1 B1 --name 'USER SAVE'
+./dream-pilot copy A1 A1 --all --dest-host 192.168.1.57 --replace
+./dream-pilot move A1 B1 --name 'USER SAVE' --replace
+./dream-pilot delete A1 --name 'USER SAVE'
+./dream-pilot format B1
 ```
 
-`list` shows on-card filenames, file types, and block counts. `pull`
-downloads the installed game by default. Use `--name` for a specific game
-or save. For a raw name that cannot be typed as text, use the `--name-hex`
-value shown by `list`. Slot and connection options work the same way as
-for uploads.
+`list` shows on-card filenames, file types, and block counts (add `--long` for
+free/total blocks, copy-protection flags, and timestamps). `inspect` reads a
+file's VMS header descriptions, CRC, icon frames, and eyecatch metadata without
+downloading the full save payload. `copy` and `move` run directly on the
+console when targeting another slot on the same Dreamcast, or stream verified
+files between two consoles when `--dest-host` or `--dest-serial` is given.
+`delete` removes selected files (or `--all`), and `format` initializes a clean
+200-block Dreamcast filesystem.
+
+`pull` downloads the installed game by default. Use `--name` for a specific
+game or save. For a raw name that cannot be typed as text, use the `--name-hex`
+value shown by `list`. Slot and connection options work the same way as for
+uploads.
 
 The receiver follows the file's FAT chain and returns every block in
 file order. The client checks the length and CRC and saves the complete
 VMS. Omit the destination path to save using the on-card filename with
 a `.vms` extension. Existing local files are protected from overwrites.
+
+### Clock, BIOS settings, and receiver status
+
+```sh
+./dream-pilot status
+./dream-pilot clock
+./dream-pilot clock ntp
+./dream-pilot clock manual
+./dream-pilot clock --set "2026-12-23 14:45"
+./dream-pilot clock --now
+./dream-pilot system
+./dream-pilot system --language english --audio stereo --autostart on
+./dream-pilot system exit-bios
+```
+
+`status` prints the console's network/serial state, GDEMU presence, clock, BIOS
+settings, and an 8-slot VMU summary. `clock` switches between NTP and manual
+mode or sets the Dreamcast clock directly (`--now` uses your computer's local
+time). `system` views or updates Dreamcast BIOS flash settings (`--language`,
+`--audio`, `--autostart`) or returns the console to the Dreamcast BIOS
+(`system exit-bios`).
 
 ### Browse and launch GDEMU games
 
@@ -361,8 +466,9 @@ On the Dreamcast controller, use **L**, **R**, or **Start** to switch
 tabs. In Games, move through the list with the D-pad or analog stick.
 Press **A** to launch, **X** for the Favorites shortcut, **Y** for collections,
 and **B** to go back within the game browser.
-The VMUs tab shows the attached memory cards and the Connection tab
-shows the receiver's network and serial status.
+The VMUs tab shows the attached memory cards, the Connection tab shows the
+receiver's network and serial status, and the System tab manages clock,
+BIOS settings, and returning to the Dreamcast BIOS.
 
 While preparing a selected disc, DreamPilot displays a progress dialog with
 an animated spinner. If drive initialization fails, the status at the bottom
@@ -476,4 +582,4 @@ Copyright 2026 Walter Tetzner. DreamPilot is licensed under the
 
 See the [KallistiOS license information](kos/doc/LICENSE.md) for the SDK.
 The Dreamcast UI embeds a Fira Sans bitmap font under the
-[SIL Open Font License](receiver_font.LICENSE).
+[SIL Open Font License](dreamcast/src/receiver_font.LICENSE).

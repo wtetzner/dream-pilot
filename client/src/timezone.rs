@@ -117,7 +117,7 @@ fn checkpoint_request(enabled: Option<bool>) -> [u8; crate::HEADER_SIZE] {
 fn read_checkpoint(input: impl BufRead) -> Result<bool, String> {
     match read_reply(input) {
         Ok(value) if value == "on" => Ok(true),
-        Ok(value) if value == "off" => Ok(false),
+        Ok(value) if value == "off" || value == "skip" => Ok(false),
         Ok(_) => Err("Dreamcast returned an invalid checkpoint setting".into()),
         Err(error)
             if error == "Unsupported upload protocol. Update the receiver and uploader together."
@@ -232,6 +232,7 @@ mod tests {
         }
         assert!(read_checkpoint(&b"OK on\n"[..]).unwrap());
         assert!(!read_checkpoint(&b"OK off\n"[..]).unwrap());
+        assert!(!read_checkpoint(&b"OK skip\n"[..]).unwrap());
         assert!(read_checkpoint(&b"OK maybe\n"[..]).is_err());
         assert_eq!(
             read_checkpoint(&b"ERR Flash full.\n"[..]).unwrap_err(),

@@ -22,3 +22,8 @@ repository-level notice. They allow release builds to collect notices offline.
   declares MIT and credits Steven Sheldon. Its crate archive and pinned
   source tree contain no separate license or copyright notice, so the
   standard grant is provided alongside the package's declared authorship.
+- `cantarell/OFL.txt` is the SIL Open Font License 1.1 notice for
+  `Cantarell-Regular.ttf` (version 0.05), which `sctk-adwaita` embeds via
+  `include_bytes!` when its `ab_glyph` feature is enabled on Linux. The
+  copyright lines come from the embedded font's `name` table, and the
+  release script verifies the font's SHA-256 against the pinned crate.

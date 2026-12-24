@@ -9,7 +9,8 @@ publish = false
 [dependencies]
 clap = { version = "4.6.10", features = ["derive"] }
 serialport = { version = "4.10.1", default-features = false }
-iced = { version = "0.14.0", default-features = false, features = ["tiny-skia", "thread-pool", "x11", "wayland", "advanced-shaping", "linux-theme-detection"] }
+iced = { version = "0.14.0", default-features = false, features = ["tiny-skia", "thread-pool", "x11", "wayland", "advanced-shaping", "linux-theme-detection", "advanced"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "bmp", "webp", "ico", "pnm"] }
 rfd = { version = "0.17.2", default-features = false, features = ["xdg-portal"] }
 serde = { version = "1.0", features = ["derive"] }
 toml = "0.8.23"

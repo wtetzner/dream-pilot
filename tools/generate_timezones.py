@@ -164,7 +164,9 @@ def generate(tzdir, output):
     header.append("_Static_assert(sizeof(fixed_offset_names) / sizeof(fixed_offset_names[0]) ==")
     header.append("               RECEIVER_ZONE_MAX_OFFSET - RECEIVER_ZONE_MIN_OFFSET + 1,")
     header.append('               "fixed offset names match the supported range");\n')
-    (output / "receiver_timezones_data.h").write_text("\n".join(header), encoding="utf-8")
+    dreamcast_src = output / "dreamcast" / "src"
+    dreamcast_src.mkdir(parents=True, exist_ok=True)
+    (dreamcast_src / "receiver_timezones_data.h").write_text("\n".join(header), encoding="utf-8")
     assets = output / "client" / "assets"
     assets.mkdir(parents=True, exist_ok=True)
     (assets / "timezones.txt").write_text("\n".join(names) + "\n", encoding="utf-8")

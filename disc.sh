@@ -72,7 +72,7 @@ fi
 scratch=$(mktemp -d "$TMPDIR/disc.XXXXXX")
 trap 'rm -f "$scratch/PAD.BIN" "$scratch/FONTLIC.TXT" "$scratch/disc.cdi" "$scratch/OPENMENU.INI" "$scratch/LIST.INI" "$scratch/CATALOG.TOM"; rmdir "$scratch"' EXIT
 
-cp "$root/receiver_font.LICENSE" "$scratch/FONTLIC.TXT"
+cp "$root/dreamcast/src/receiver_font.LICENSE" "$scratch/FONTLIC.TXT"
 disc_files=(-f PAD.BIN -f FONTLIC.TXT)
 if [[ -n ${GDEMU_CATALOG:-} ]]; then
     catalog_name=$(basename -- "$GDEMU_CATALOG" | tr '[:lower:]' '[:upper:]')

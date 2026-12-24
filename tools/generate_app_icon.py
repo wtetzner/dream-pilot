@@ -13,7 +13,7 @@ SIZE = 128
 
 
 def spinner_points():
-    source = (ROOT / "receiver_ui_render.c").read_text()
+    source = (ROOT / "dreamcast" / "src" / "receiver_ui_render.c").read_text()
     table = re.search(
         r"static const int offsets\[RECEIVER_UI_SPINNER_STEPS\]\[2\] = \{(.*?)\};",
         source,

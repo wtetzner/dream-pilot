@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-if [[ $# -lt 2 || $# -gt 3 ]]; then
-    echo "Usage: $0 BUNDLE EXECUTABLE [DISC_IMAGE]" >&2
+if [[ $# -lt 2 || $# -gt 4 ]]; then
+    echo "Usage: $0 BUNDLE EXECUTABLE [DISC_IMAGE] [NOTICES_DIR]" >&2
     exit 2
 fi
 
@@ -10,6 +10,7 @@ root=$(cd -- "$(dirname -- "$0")/.." && pwd)
 contents="$1/Contents"
 binary=$2
 disc=${3:-}
+notices=${4:-}
 mkdir -p "$contents/MacOS" "$contents/Resources"
 
 # Hard links keep release archives small and let the CLI and bundle work
@@ -28,8 +29,19 @@ install_file() {
 
 install_file "$binary" "$contents/MacOS/dream-pilot"
 install_file "$root/client/assets/dream-pilot.icns" "$contents/Resources/dream-pilot.icns"
+install_file "$root/LICENSE" "$contents/Resources/LICENSE"
 if [[ -n "$disc" && -f "$disc" ]]; then
     install_file "$disc" "$contents/Resources/disc.cdi"
+fi
+if [[ -n "$notices" && -d "$notices" ]]; then
+    notices=${notices%/}
+    rm -rf "$contents/Resources/notices"
+    while IFS= read -r -d '' file; do
+        relative=${file#"$notices"/}
+        destination="$contents/Resources/notices/$relative"
+        mkdir -p "$(dirname -- "$destination")"
+        install_file "$file" "$destination"
+    done < <(find "$notices" -type f -print0)
 fi
 
 version=$(sed -n 's/^version = "\([^"]*\)"$/\1/p' "$root/client/Cargo.toml" | head -n 1)
@@ -48,6 +60,7 @@ cat > "$contents/Info.plist.new.$$" <<EOF
     <key>CFBundleShortVersionString</key><string>$version</string>
     <key>CFBundleVersion</key><string>$version</string>
     <key>NSHighResolutionCapable</key><true/>
+    <key>NSLocalNetworkUsageDescription</key><string>DreamPilot discovers and connects to Dreamcast consoles on your local network.</string>
 </dict>
 </plist>
 EOF

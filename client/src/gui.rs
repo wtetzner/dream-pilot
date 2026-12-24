@@ -1,20 +1,37 @@
 use crate::{
     card::Card,
     connection::Endpoint,
-    desktop::{self, DesktopFile, DesktopGame},
-    timezone, Slot, DEFAULT_PORT,
+    desktop::{self, DesktopGame},
+    system::{self, BiosLanguage, LocalDateTime, NetworkKind, SystemState},
+    timezone,
+    vmu_icon::{self, VmuAppearance},
+    vmu_ops::{
+        self, DetailsKind, FileDetails, ManageOp, PixelImage, RichCatalog, RichFile, SlotInfo,
+        SlotPresence, VmuIconArt,
+    },
+    Slot, DEFAULT_PORT, MAX_VMUS,
 };
 use iced::{
     alignment, border, color,
     widget::{
-        button, checkbox, column, container, pick_list, row, scrollable, text, text_input, Button,
-        Column,
+        button, checkbox, column, container, pick_list, row, scrollable, stack, text, text_input,
+        Button, Column,
     },
-    Color, Element, Font, Length, Task, Theme,
+    Color, Element, Font, Length, Shadow, Subscription, Task, Theme, Vector,
 };
-use std::{fmt, path::PathBuf};
+use std::path::PathBuf;
 
 mod app_icon;
+mod console;
+mod context_menu;
+mod pixel_art;
+
+use console::{
+    all_slots, animation_frame, endpoint_label, probe_console, same_console, slot_index,
+    ConnectDialog, ConsoleHealth, ConsoleId, ConsoleSession, ConsoleTab, GameFilter,
+    ManualTransport, PrefetchItem, ProbedConsole, TransferDialog, TransferTargetChoice, Upload,
+    VmuRightPane, VmuSubView,
+};
 
 pub(super) fn run() -> Result<(), String> {
     #[cfg(target_os = "macos")]
@@ -24,17 +41,7 @@ pub(super) fn run() -> Result<(), String> {
     iced::application(App::new, App::update, App::view)
         .title("DreamPilot")
         .window(app_icon::window_settings())
-        .subscription(|_: &App| {
-            let close = iced::window::close_requests().map(Message::CloseRequested);
-            #[cfg(target_os = "windows")]
-            let close = iced::Subscription::batch([
-                close,
-                iced::window::open_events().map(Message::WindowOpened),
-            ]);
-            close
-        })
-        // With no explicit theme, Iced follows the OS appearance, including
-        // changes while the window is open.
+        .subscription(App::subscription)
         .style(|_, theme| {
             let colors = Appearance::for_theme(theme);
             iced::theme::Style {
@@ -44,6 +51,17 @@ pub(super) fn run() -> Result<(), String> {
         })
         .run()
         .map_err(|error| error.to_string())
+}
+
+fn anim_tick_stream() -> impl iced::futures::Stream<Item = Message> {
+    let (mut tx, rx) = iced::futures::channel::mpsc::channel(2);
+    std::thread::spawn(move || loop {
+        std::thread::sleep(std::time::Duration::from_millis(33));
+        if tx.try_send(Message::AnimTick).is_err() && tx.is_closed() {
+            break;
+        }
+    });
+    rx
 }
 
 /// Colors for the custom panels and text. Standard widgets use Iced's
@@ -102,56 +120,15 @@ fn muted_text(theme: &Theme) -> text::Style {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Page {
-    Vmu,
-    Games,
-    TimeZone,
-    Card,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Connection {
-    Automatic,
-    Network,
-    Serial,
-}
-
-impl fmt::Display for Connection {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Automatic => f.write_str("Discover"),
-            Self::Network => f.write_str("Network"),
-            Self::Serial => f.write_str("USB serial"),
-        }
+fn warning_text(theme: &Theme) -> text::Style {
+    text::Style {
+        color: Some(Appearance::for_theme(theme).warning),
     }
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-enum GameFilter {
-    #[default]
-    All,
-    Favorites,
-    Collection(String),
-}
-
-impl fmt::Display for GameFilter {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::All => f.write_str("All games"),
-            Self::Favorites => f.write_str("Favorites"),
-            Self::Collection(name) => f.write_str(name),
-        }
-    }
-}
-
-impl GameFilter {
-    fn matches(&self, favorite: bool, collections: &[String]) -> bool {
-        match self {
-            Self::All => true,
-            Self::Favorites => favorite,
-            Self::Collection(name) => collections.contains(name),
-        }
+fn error_text(theme: &Theme) -> text::Style {
+    text::Style {
+        color: Some(Appearance::for_theme(theme).error),
     }
 }
 
@@ -164,43 +141,137 @@ fn filters<'a>(collections: impl Iterator<Item = &'a String>) -> Vec<GameFilter>
     options
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Workspace {
+    Card,
+    Console(ConsoleId),
+}
+
 #[derive(Clone, Debug)]
-struct Upload {
-    path: PathBuf,
-    slot: Option<Slot>,
+enum Dialog {
+    Connect(ConnectDialog),
+    Transfer(TransferDialog),
 }
 
 #[derive(Clone, Debug)]
 enum Confirmation {
-    Remove(usize),
-    Save,
+    RemoveCardGame(usize),
+    SaveCard,
     OpenCard,
     Close(iced::window::Id),
-    Launch(u16),
+    LaunchGame { id: ConsoleId, slot: u16 },
+    FormatVmu { id: ConsoleId, slot: Slot },
+    DeleteFiles {
+        id: ConsoleId,
+        slot: Slot,
+        files: Vec<RichFile>,
+        all: bool,
+    },
+    ExitBios(ConsoleId),
 }
 
 #[derive(Clone, Debug)]
 enum Outcome {
-    Found(Vec<Endpoint>),
-    Slots(Vec<Slot>),
-    Files(Vec<DesktopFile>),
-    Games(Vec<DesktopGame>),
-    TimeZone {
+    DiscoveredForConnect(Vec<Endpoint>),
+    DiscoveredForTransfer(Vec<Endpoint>),
+    Connected(ProbedConsole),
+    RefreshedConsole {
+        id: ConsoleId,
+        probed: ProbedConsole,
+    },
+    SlotsInfo {
+        id: ConsoleId,
+        slots: [SlotInfo; MAX_VMUS],
+    },
+    CatalogLoaded {
+        id: ConsoleId,
+        slot: Slot,
+        slots: Option<[SlotInfo; MAX_VMUS]>,
+        catalog: RichCatalog,
+        invalidate_details: bool,
+    },
+    FileDetails {
+        id: ConsoleId,
+        slot: Slot,
+        details: FileDetails,
+    },
+    PrefetchCatalog {
+        id: ConsoleId,
+        gen: u64,
+        slot: Slot,
+        result: Result<RichCatalog, String>,
+    },
+    PrefetchDetails {
+        id: ConsoleId,
+        gen: u64,
+        slot: Slot,
+        result: Result<FileDetails, String>,
+    },
+    BiosIcon {
+        id: ConsoleId,
+        shape: u8,
+        bits: [u8; 128],
+    },
+    AppearanceUpdated {
+        id: ConsoleId,
+        slot: Slot,
+        message: String,
+        appearance: Option<VmuAppearance>,
+        slots: Option<[SlotInfo; MAX_VMUS]>,
+        catalog: Option<RichCatalog>,
+    },
+    VmuMutated {
+        id: ConsoleId,
+        message: String,
+        slots: Option<[SlotInfo; MAX_VMUS]>,
+        catalogs: Vec<(Slot, RichCatalog)>,
+        dest_refresh: Option<(ConsoleId, [SlotInfo; MAX_VMUS], Option<(Slot, RichCatalog)>)>,
+    },
+    Uploaded {
+        id: ConsoleId,
+        message: String,
+        remaining: Vec<Upload>,
+        slots: Option<[SlotInfo; MAX_VMUS]>,
+        catalogs: Vec<(Slot, RichCatalog)>,
+    },
+    Downloaded(String),
+    Games {
+        id: ConsoleId,
+        games: Vec<DesktopGame>,
+    },
+    Launched {
+        id: ConsoleId,
+        slot: u16,
+        message: String,
+    },
+    SystemUpdated {
+        id: ConsoleId,
+        state: SystemState,
+        message: String,
+    },
+    LegacyTimeZone {
+        id: ConsoleId,
         name: String,
         applied: bool,
         checkpoint: Option<bool>,
     },
-    Checkpoint(bool),
-    Uploaded {
-        message: String,
-        remaining: Vec<Upload>,
-        files: Option<Vec<DesktopFile>>,
+    LegacyCheckpoint {
+        id: ConsoleId,
+        enabled: bool,
     },
-    Downloaded(String),
-    Launched(String),
+    ExitedBios {
+        id: ConsoleId,
+        message: String,
+    },
     OpenedCard(Card),
-    Imported(Card),
+    ImportedCard(Card),
     SavedCard(Card),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SaveArtTarget {
+    Icon { frame: usize, animated_gif: bool },
+    Eyecatch,
 }
 
 #[derive(Clone, Debug)]
@@ -208,18 +279,67 @@ enum Message {
     CloseRequested(iced::window::Id),
     #[cfg(target_os = "windows")]
     WindowOpened(iced::window::Id),
-    Navigate(Page),
-    ConnectionMode(Connection),
-    Host(String),
-    Port(String),
-    Serial(String),
-    Discover,
-    Receiver(Endpoint),
-    Connect,
+    AnimTick,
+    SelectWorkspace(Workspace),
+    SelectConsoleTab(ConsoleTab),
+    RefreshConsole,
+    DisconnectConsole(ConsoleId),
+
+    // Connect Console dialog
+    OpenConnectDialog,
+    CloseDialog,
+    ConnectScan,
+    ConnectPickDiscovered(Endpoint),
+    ConnectManualTransport(ManualTransport),
+    ConnectHostInput(String),
+    ConnectPortInput(String),
+    ConnectSerialInput(String),
+    ConnectSubmitDiscovered,
+    ConnectSubmitManual,
+
+    // VMUs tab
     RefreshSlots,
-    Slot(Slot),
+    OpenVmuSlot(Slot),
+    OpenVmuUpload(Slot),
+    BackToVmuGrid,
     RefreshFiles,
-    MarkFile(usize, bool),
+    InspectFile(usize),
+    SaveArtAs(SaveArtTarget),
+    SaveArtChosen {
+        path: Option<PathBuf>,
+        frames: Vec<PixelImage>,
+        frame: usize,
+        anim_speed: u16,
+    },
+    SelectVmuRightPane(VmuRightPane),
+    ToggleMarkFile(usize, bool),
+    MarkAllFiles(bool),
+    RequestDeleteFiles { all: bool },
+    RequestFormatVmu(Slot),
+    OpenCustomizeVmu(Slot),
+    VmuShapeChoice(String),
+    VmuColorPreset(String),
+    VmuColorInput(String),
+    VmuClearIconData(bool),
+    VmuInvertLcd(bool),
+    ApplyVmuAppearance,
+    BrowseCustomIcon,
+    CustomIconChosen(Option<PathBuf>),
+    ClearCustomIconNow,
+
+    // Copy / Move dialog
+    OpenTransferDialog { move_files: bool, all_files: bool },
+    TransferScan,
+    TransferPickTarget(TransferTargetChoice),
+    TransferManualTransport(ManualTransport),
+    TransferHostInput(String),
+    TransferPortInput(String),
+    TransferSerialInput(String),
+    TransferPickDestSlot(Slot),
+    TransferToggleReplace(bool),
+    TransferSubmit,
+
+    // Upload / Download .vms
     MarkBatchSlot(Slot, bool),
     BrowseUploads,
     UploadsChosen(Vec<PathBuf>),
@@ -228,22 +348,35 @@ enum Message {
     UploadData(bool),
     UploadReplace(bool),
     UploadName(String),
-    Upload,
-    DownloadFiles,
+    UploadRun,
+    DownloadSelected,
     DownloadInstalled,
     DownloadChosen(Option<PathBuf>, bool, bool),
+
+    // Games tab
     RefreshGames,
-    RemoteSearch(String),
-    RemoteFilter(GameFilter),
-    RemoteSlot(String),
-    RequestLaunch,
-    RefreshTimeZone,
+    GameSearch(String),
+    GameFilter(GameFilter),
+    GameSlotInput(String),
+    RequestLaunchGame,
+
+    // System tab
+    SetClockNtp(bool),
+    ClockInput(String),
+    ApplyManualClock,
+    SyncClockToComputer,
     TimeZoneSearch(String),
     ChooseTimeZone(String),
     ApplyTimeZone,
     TimeZoneOffset(String),
     ApplyTimeZoneOffset,
     SetCheckpoint(bool),
+    SetBiosLanguage(BiosLanguage),
+    SetBiosAudio(bool),
+    SetBiosAutostart(bool),
+    RequestExitBios,
+
+    // SD Card tab
     BrowseCard,
     CardChosen(Option<PathBuf>),
     ImportGames,
@@ -256,42 +389,26 @@ enum Message {
     ChangeFavorite(bool),
     ChangeCollections(String),
     MoveGame(isize),
-    RequestRemove,
+    RequestRemoveCardGame,
     BrowseTemplate,
     TemplateChosen(Option<PathBuf>),
-    RequestSave,
+    RequestSaveCard,
+
+    // Confirmations & background outcomes
     Accept,
     Cancel,
     Complete(Result<Outcome, String>),
 }
 
 struct App {
-    page: Page,
-    mode: Connection,
-    host: String,
-    port: String,
-    serial_device: String,
-    receivers: Vec<Endpoint>,
-    discovered: Option<Endpoint>,
-    endpoint: Option<Endpoint>,
-    slots: Vec<Slot>,
-    slot: Option<Slot>,
-    files: Vec<DesktopFile>,
-    selected_files: Vec<usize>,
-    batch_slots: Vec<Slot>,
-    uploads: Vec<Upload>,
-    upload_data: bool,
-    upload_replace: bool,
-    upload_name: String,
-    remote_games: Vec<DesktopGame>,
-    remote_search: String,
-    remote_filter: GameFilter,
-    remote_slot: String,
-    receiver_timezone: Option<String>,
-    receiver_checkpoint: Option<bool>,
-    timezone_choice: Option<String>,
-    timezone_search: String,
-    timezone_offset: String,
+    workspace: Workspace,
+    next_console_id: u64,
+    consoles: Vec<ConsoleSession>,
+    dialog: Option<Dialog>,
+    anim_ticks: u64,
+    vmu_shape_options: Vec<String>,
+    vmu_preset_options: Vec<String>,
+    // SD Card state
     card: Option<Card>,
     card_game: Option<usize>,
     card_search: String,
@@ -299,6 +416,7 @@ struct App {
     dirty: bool,
     collections_input: String,
     template: Option<PathBuf>,
+    // Global confirmation & status
     confirm: Option<Confirmation>,
     busy: Option<&'static str>,
     status: String,
@@ -310,32 +428,20 @@ impl App {
         #[cfg(target_os = "macos")]
         app_icon::set_dock_icon();
         Self {
-            page: Page::Vmu,
-            mode: Connection::Automatic,
-            host: String::new(),
-            port: DEFAULT_PORT.to_string(),
-            serial_device: String::new(),
-            receivers: Vec::new(),
-            discovered: None,
-            endpoint: None,
-            slots: Vec::new(),
-            slot: None,
-            files: Vec::new(),
-            selected_files: Vec::new(),
-            batch_slots: Vec::new(),
-            uploads: Vec::new(),
-            upload_data: false,
-            upload_replace: true,
-            upload_name: String::new(),
-            remote_games: Vec::new(),
-            remote_search: String::new(),
-            remote_filter: GameFilter::All,
-            remote_slot: String::new(),
-            receiver_timezone: None,
-            receiver_checkpoint: None,
-            timezone_choice: None,
-            timezone_search: String::new(),
-            timezone_offset: String::new(),
+            workspace: Workspace::Card,
+            next_console_id: 1,
+            consoles: Vec::new(),
+            dialog: None,
+            anim_ticks: 0,
+            vmu_shape_options: vmu_icon::BIOS_ICON_NAMES
+                .iter()
+                .enumerate()
+                .map(|(i, name)| format!("#{i} {name}"))
+                .collect(),
+            vmu_preset_options: vmu_icon::COLOR_PRESETS
+                .iter()
+                .map(|preset| preset.name.to_owned())
+                .collect(),
             card: None,
             card_game: None,
             card_search: String::new(),
@@ -345,14 +451,55 @@ impl App {
             template: crate::menu_image::default_template(),
             confirm: None,
             busy: None,
-            status: "Start the receiver on your Dreamcast, then discover or connect.".into(),
+            status: "Manage a GDEMU SD card or click + Connect Console to connect to a Dreamcast."
+                .into(),
             failed: false,
         }
+    }
+
+    fn subscription(&self) -> Subscription<Message> {
+        let mut subs = vec![iced::window::close_requests().map(Message::CloseRequested)];
+        #[cfg(target_os = "windows")]
+        subs.push(iced::window::open_events().map(Message::WindowOpened));
+        if self.dialog.is_none()
+            && self
+                .active_console()
+                .is_some_and(ConsoleSession::has_visible_animation)
+        {
+            subs.push(Subscription::run(anim_tick_stream));
+        }
+        Subscription::batch(subs)
     }
 
     fn status(&mut self, value: impl Into<String>, failed: bool) {
         self.status = value.into();
         self.failed = failed;
+    }
+
+    fn ready(&self) -> bool {
+        self.busy.is_none() && self.confirm.is_none() && self.dialog.is_none()
+    }
+
+    fn active_console(&self) -> Option<&ConsoleSession> {
+        let Workspace::Console(id) = self.workspace else {
+            return None;
+        };
+        self.consoles.iter().find(|c| c.id == id)
+    }
+
+    fn active_console_mut(&mut self) -> Option<&mut ConsoleSession> {
+        let Workspace::Console(id) = self.workspace else {
+            return None;
+        };
+        self.consoles.iter_mut().find(|c| c.id == id)
+    }
+
+    fn console_by_id(&self, id: ConsoleId) -> Option<&ConsoleSession> {
+        self.consoles.iter().find(|c| c.id == id)
+    }
+
+    fn console_by_id_mut(&mut self, id: ConsoleId) -> Option<&mut ConsoleSession> {
+        self.consoles.iter_mut().find(|c| c.id == id)
     }
 
     fn work(
@@ -362,8 +509,6 @@ impl App {
     ) -> Task<Message> {
         self.busy = Some(status);
         self.status(status, false);
-        // File operations and the existing synchronous network protocol use
-        // worker threads so a slow modem or SD card cannot block rendering.
         let (sender, receiver) = iced::futures::channel::oneshot::channel();
         std::thread::spawn(move || {
             let _ = sender.send(work());
@@ -378,316 +523,1175 @@ impl App {
         )
     }
 
-    fn selected_endpoint(&self) -> Result<Endpoint, String> {
-        let parse_port = || {
-            self.port
-                .parse::<u16>()
-                .ok()
-                .filter(|&port| port > 0)
-                .ok_or_else(|| "Enter a port from 1 through 65535.".to_owned())
-        };
-        match self.mode {
-            Connection::Automatic => self
-                .discovered
-                .clone()
-                .ok_or_else(|| "Select a discovered Dreamcast.".into()),
-            Connection::Network if self.host.trim().is_empty() => {
-                Err("Enter the Dreamcast's hostname or IP address.".into())
-            }
-            Connection::Network => Ok(Endpoint::Host(self.host.trim().into(), parse_port()?)),
-            Connection::Serial if self.serial_device.trim().is_empty() => {
-                Err("Enter the serial device path or COM port.".into())
-            }
-            Connection::Serial => Ok(Endpoint::Serial {
-                path: self.serial_device.trim().into(),
-                id: None,
-            }),
-        }
-    }
-
-    fn connect(&mut self, endpoint: Endpoint) -> Task<Message> {
-        self.endpoint = Some(endpoint.clone());
-        self.slots.clear();
-        self.slot = None;
-        self.files.clear();
-        self.selected_files.clear();
-        self.batch_slots.clear();
-        self.remote_games.clear();
-        self.receiver_timezone = None;
-        self.receiver_checkpoint = None;
-        self.timezone_choice = None;
-        self.timezone_offset.clear();
-        for upload in &mut self.uploads {
-            upload.slot = None;
-        }
-        match self.page {
-            Page::Games => self.refresh_games(),
-            Page::TimeZone => self.refresh_timezone(),
-            _ => self.refresh_slots(),
-        }
-    }
-
-    fn refresh_timezone(&mut self) -> Task<Message> {
-        if let Some(mut endpoint) = self.endpoint.clone() {
-            self.work("Reading the Dreamcast clock settings…", move || {
-                let name = timezone::receiver_zone(&mut endpoint, None)?;
-                let checkpoint = timezone::receiver_checkpoint(&mut endpoint, None).ok();
-                Ok(Outcome::TimeZone {
-                    name,
-                    applied: false,
-                    checkpoint,
-                })
-            })
-        } else {
-            Task::none()
-        }
-    }
-
-    fn apply_timezone(&mut self, name: String) -> Task<Message> {
-        if let Some(mut endpoint) = self.endpoint.clone() {
-            self.work("Setting the Dreamcast time zone…", move || {
-                let name = timezone::receiver_zone(&mut endpoint, Some(&name))?;
-                let checkpoint = timezone::receiver_checkpoint(&mut endpoint, None).ok();
-                Ok(Outcome::TimeZone {
-                    name,
-                    applied: true,
-                    checkpoint,
-                })
-            })
-        } else {
-            Task::none()
-        }
-    }
-
-    fn set_checkpoint(&mut self, enabled: bool) -> Task<Message> {
-        if let Some(mut endpoint) = self.endpoint.clone() {
-            self.receiver_checkpoint = None;
-            self.work("Setting BIOS clock checkpoint updates…", move || {
-                timezone::receiver_checkpoint(&mut endpoint, Some(enabled)).map(Outcome::Checkpoint)
-            })
-        } else {
-            Task::none()
-        }
-    }
-
-    fn refresh_slots(&mut self) -> Task<Message> {
-        if let Some(endpoint) = self.endpoint.clone() {
-            self.work("Checking connected VMUs…", move || {
-                desktop::slots(&endpoint).map(Outcome::Slots)
-            })
-        } else {
-            Task::none()
-        }
-    }
-
-    fn refresh_files(&mut self) -> Task<Message> {
-        self.files.clear();
-        self.selected_files.clear();
-        if let (Some(endpoint), Some(slot)) = (self.endpoint.clone(), self.slot) {
-            self.work("Reading VMU directory…", move || {
-                desktop::list_files(&endpoint, slot).map(Outcome::Files)
-            })
-        } else {
-            Task::none()
-        }
-    }
-
-    fn refresh_games(&mut self) -> Task<Message> {
-        self.remote_games.clear();
-        if let Some(endpoint) = self.endpoint.clone() {
-            self.work("Reading the Dreamcast game catalog…", move || {
-                desktop::games(&endpoint).map(Outcome::Games)
-            })
-        } else {
-            Task::none()
-        }
+    fn work_background(
+        work: impl FnOnce() -> Result<Outcome, String> + Send + 'static,
+    ) -> Task<Message> {
+        let (sender, receiver) = iced::futures::channel::oneshot::channel();
+        std::thread::spawn(move || {
+            let _ = sender.send(work());
+        });
+        Task::perform(
+            async move {
+                receiver
+                    .await
+                    .unwrap_or_else(|_| Err("Background operation stopped.".into()))
+            },
+            Message::Complete,
+        )
     }
 
     fn select_card_game(&mut self, index: Option<usize>) {
         self.card_game = index;
         self.collections_input = index
-            .and_then(|index| self.card.as_ref()?.games.get(index))
-            .map_or_else(String::new, |game| game.collections.join(", "));
+            .and_then(|i| self.card.as_ref()?.games.get(i))
+            .map(|game| game.collections.join(", "))
+            .unwrap_or_default();
     }
 
-    fn update(&mut self, message: Message) -> Task<Message> {
-        if let Message::CloseRequested(id) = message {
-            if self.busy.is_some() {
-                self.status(
-                    "Wait for the current operation to finish before closing.",
-                    true,
-                );
-                return Task::none();
+    fn browse_card(&mut self) -> Task<Message> {
+        self.busy = Some("Choosing GDEMU SD card…");
+        Task::perform(
+            async {
+                rfd::AsyncFileDialog::new()
+                    .set_title("Choose the root folder of the GDEMU SD card")
+                    .pick_folder()
+                    .await
+                    .map(|folder| folder.path().to_owned())
+            },
+            Message::CardChosen,
+        )
+    }
+
+    fn start_connect_scan(&mut self) -> Task<Message> {
+        let port = match &mut self.dialog {
+            Some(Dialog::Connect(dlg)) => {
+                dlg.scanning = true;
+                dlg.error = None;
+                dlg.port
+                    .trim()
+                    .parse::<u16>()
+                    .ok()
+                    .filter(|&p| p > 0)
+                    .unwrap_or(DEFAULT_PORT)
             }
-            if self.dirty {
-                self.confirm = Some(Confirmation::Close(id));
-                return Task::none();
+            _ => DEFAULT_PORT,
+        };
+        Self::work_background(move || desktop::discover(port).map(Outcome::DiscoveredForConnect))
+    }
+
+    fn start_transfer_scan(&mut self) -> Task<Message> {
+        let port = match &mut self.dialog {
+            Some(Dialog::Transfer(dlg)) => {
+                dlg.scanning = true;
+                dlg.error = None;
+                dlg.port
+                    .trim()
+                    .parse::<u16>()
+                    .ok()
+                    .filter(|&p| p > 0)
+                    .unwrap_or(DEFAULT_PORT)
             }
-            return iced::window::close(id);
+            _ => DEFAULT_PORT,
+        };
+        Self::work_background(move || desktop::discover(port).map(Outcome::DiscoveredForTransfer))
+    }
+
+    fn connect_endpoint(&mut self, endpoint: Endpoint) -> Task<Message> {
+        if let Some(Dialog::Connect(dlg)) = &mut self.dialog {
+            dlg.connecting = true;
+            dlg.error = None;
         }
-        // Disable editing during a transfer or while a disk operation is
-        // working from a snapshot of the draft library.
+        self.status(format!("Connecting to {}…", endpoint_label(&endpoint)), false);
+        Self::work_background(move || probe_console(endpoint).map(Outcome::Connected))
+    }
+
+    fn pump_prefetch(&mut self) -> Task<Message> {
         if self.busy.is_some()
-            && !matches!(
-                message,
-                Message::Complete(_)
-                    | Message::UploadsChosen(_)
-                    | Message::DownloadChosen(_, _, _)
-                    | Message::CardChosen(_)
-                    | Message::ImagesChosen(_)
-                    | Message::TemplateChosen(_)
-            )
+            || matches!(self.dialog, Some(Dialog::Transfer(ref d)) if d.busy)
         {
             return Task::none();
         }
-        if self.confirm.is_some() && !matches!(message, Message::Accept | Message::Cancel) {
+        let mut tasks = Vec::new();
+        for console in &mut self.consoles {
+            if console.health != ConsoleHealth::Active || console.prefetch_in_flight.is_some() {
+                continue;
+            }
+            let Some(item) = console.prefetch_queue.pop_front() else {
+                continue;
+            };
+            let id = console.id;
+            let gen = console.prefetch_gen;
+            console.prefetch_in_flight = Some(gen);
+            let mut endpoint = console.endpoint.clone();
+            let task = match item {
+                PrefetchItem::SlotCatalog(slot) => Self::work_background(move || {
+                    Ok(Outcome::PrefetchCatalog {
+                        id,
+                        gen,
+                        slot,
+                        result: vmu_ops::list_rich_with_icons(&mut endpoint, slot),
+                    })
+                }),
+                PrefetchItem::FileDetails(slot, raw_name) => Self::work_background(move || {
+                    Ok(Outcome::PrefetchDetails {
+                        id,
+                        gen,
+                        slot,
+                        result: vmu_ops::read_details(&mut endpoint, slot, Some(raw_name)),
+                    })
+                }),
+            };
+            tasks.push(task);
+        }
+        Task::batch(tasks)
+    }
+
+    fn fetch_bios_icon_if_needed(&self, id: ConsoleId, shape: u8) -> Task<Message> {
+        let Some(console) = self.console_by_id(id) else {
+            return Task::none();
+        };
+        if console.bios_icon_cache.contains_key(&shape) {
             return Task::none();
         }
+        let mut endpoint = console.endpoint.clone();
+        Self::work_background(move || {
+            vmu_ops::fetch_bios_icon(&mut endpoint, shape).map(|bits| Outcome::BiosIcon {
+                id,
+                shape,
+                bits,
+            })
+        })
+    }
+
+    fn refresh_active_files(&mut self) -> Task<Message> {
+        let Some(console) = self.active_console_mut() else {
+            return Task::none();
+        };
+        let Some(slot) = console.active_slot else {
+            return Task::none();
+        };
+        console.cancel_prefetch();
+        let id = console.id;
+        let mut endpoint = console.endpoint.clone();
+        self.work("Refreshing VMU files…", move || {
+            let slots = vmu_ops::query_slots_info(&mut endpoint, true).ok();
+            let catalog = vmu_ops::list_rich_with_icons(&mut endpoint, slot)?;
+            Ok(Outcome::CatalogLoaded {
+                id,
+                slot,
+                slots,
+                catalog,
+                invalidate_details: true,
+            })
+        })
+    }
+
+    fn update(&mut self, message: Message) -> Task<Message> {
         match message {
-            Message::CloseRequested(_) => unreachable!(),
+            Message::CloseRequested(id) => {
+                if self.dirty {
+                    self.confirm = Some(Confirmation::Close(id));
+                    return Task::none();
+                }
+                return iced::window::close(id);
+            }
             #[cfg(target_os = "windows")]
-            Message::WindowOpened(id) => return app_icon::set_taskbar_icon(id).discard(),
-            Message::Navigate(page) => {
-                self.page = page;
-                self.confirm = None;
-                if self.endpoint.is_some() {
-                    match page {
-                        Page::Vmu if self.slots.is_empty() => return self.refresh_slots(),
-                        Page::Games if self.remote_games.is_empty() => return self.refresh_games(),
-                        Page::TimeZone => return self.refresh_timezone(),
-                        _ => {}
-                    }
+            Message::WindowOpened(id) => return app_icon::set_window_icon(id),
+            Message::AnimTick => {
+                self.anim_ticks = self.anim_ticks.wrapping_add(1);
+            }
+            Message::SelectWorkspace(workspace) => {
+                if self.ready() {
+                    self.workspace = workspace;
                 }
             }
-            Message::ConnectionMode(mode) => self.mode = mode,
-            Message::Host(host) => self.host = host,
-            Message::Port(port) => self.port = port,
-            Message::Serial(path) => self.serial_device = path,
-            Message::Discover => {
-                let port = match self.port.parse::<u16>().ok().filter(|&port| port > 0) {
-                    Some(port) => port,
-                    None => {
-                        self.status("Enter a valid network port.", true);
-                        return Task::none();
-                    }
+            Message::SelectConsoleTab(tab) => {
+                if let Some(console) = self.active_console_mut() {
+                    console.tab = tab;
+                }
+            }
+            Message::RefreshConsole => {
+                let Some(console) = self.active_console_mut() else {
+                    return Task::none();
                 };
-                return self.work("Searching network and USB serial…", move || {
-                    desktop::discover(port).map(Outcome::Found)
+                console.cancel_prefetch();
+                let id = console.id;
+                let endpoint = console.endpoint.clone();
+                return self.work("Refreshing Dreamcast status…", move || {
+                    probe_console(endpoint).map(|probed| Outcome::RefreshedConsole { id, probed })
                 });
             }
-            Message::Receiver(endpoint) => {
-                self.discovered = Some(endpoint);
-            }
-            Message::Connect => match self.selected_endpoint() {
-                Ok(endpoint) => return self.connect(endpoint),
-                Err(error) => self.status(error, true),
-            },
-            Message::RefreshTimeZone => return self.refresh_timezone(),
-            Message::TimeZoneSearch(search) => self.timezone_search = search,
-            Message::ChooseTimeZone(zone) => self.timezone_choice = Some(zone),
-            Message::ApplyTimeZone => {
-                if let Some(name) = self.timezone_choice.clone() {
-                    return self.apply_timezone(name);
+            Message::DisconnectConsole(id) => {
+                if !self.ready() {
+                    return Task::none();
                 }
-            }
-            Message::TimeZoneOffset(value) => self.timezone_offset = value,
-            Message::ApplyTimeZoneOffset => match timezone::parse_offset(&self.timezone_offset) {
-                Ok(name) => return self.apply_timezone(name),
-                Err(error) => self.status(error, true),
-            },
-            Message::SetCheckpoint(enabled) => return self.set_checkpoint(enabled),
-            Message::RefreshSlots => return self.refresh_slots(),
-            Message::Slot(slot) => {
-                self.slot = Some(slot);
-                return self.refresh_files();
-            }
-            Message::RefreshFiles => return self.refresh_files(),
-            Message::MarkFile(index, selected) => {
-                if selected {
-                    if !self.selected_files.contains(&index) {
-                        self.selected_files.push(index);
+                if let Some(pos) = self.consoles.iter().position(|c| c.id == id) {
+                    let label = self.consoles[pos].label();
+                    self.consoles.remove(pos);
+                    if self.workspace == Workspace::Console(id) {
+                        self.workspace = self
+                            .consoles
+                            .first()
+                            .map_or(Workspace::Card, |c| Workspace::Console(c.id));
                     }
-                } else {
-                    self.selected_files.retain(|&value| value != index);
+                    self.status(format!("Disconnected from {label}."), false);
                 }
             }
-            Message::MarkBatchSlot(slot, selected) => {
-                if selected {
-                    if !self.batch_slots.contains(&slot) {
-                        self.batch_slots.push(slot);
+
+            // ---------- Connect Console dialog ----------
+            Message::OpenConnectDialog => {
+                if self.busy.is_none() && self.confirm.is_none() {
+                    self.dialog = Some(Dialog::Connect(ConnectDialog::new()));
+                    return self.start_connect_scan();
+                }
+            }
+            Message::CloseDialog => {
+                let locked = match &self.dialog {
+                    Some(Dialog::Connect(d)) => d.connecting,
+                    Some(Dialog::Transfer(d)) => d.busy,
+                    None => false,
+                };
+                if !locked {
+                    self.dialog = None;
+                }
+            }
+            Message::ConnectScan => return self.start_connect_scan(),
+            Message::ConnectPickDiscovered(endpoint) => {
+                if let Some(Dialog::Connect(dlg)) = &mut self.dialog {
+                    dlg.selected = Some(endpoint);
+                    dlg.error = None;
+                }
+            }
+            Message::ConnectManualTransport(transport) => {
+                if let Some(Dialog::Connect(dlg)) = &mut self.dialog {
+                    dlg.manual_transport = transport;
+                    dlg.error = None;
+                }
+            }
+            Message::ConnectHostInput(value) => {
+                if let Some(Dialog::Connect(dlg)) = &mut self.dialog {
+                    dlg.host = value;
+                    dlg.error = None;
+                }
+            }
+            Message::ConnectPortInput(value) => {
+                if let Some(Dialog::Connect(dlg)) = &mut self.dialog {
+                    if value.bytes().all(|b| b.is_ascii_digit()) && value.len() <= 5 {
+                        dlg.port = value;
                     }
-                } else {
-                    self.batch_slots.retain(|&value| value != slot);
                 }
             }
-            Message::BrowseUploads => {
-                self.busy = Some("Selecting VMS files…");
+            Message::ConnectSerialInput(value) => {
+                if let Some(Dialog::Connect(dlg)) = &mut self.dialog {
+                    dlg.serial_device = value;
+                    dlg.error = None;
+                }
+            }
+            Message::ConnectSubmitDiscovered => {
+                let endpoint = match &self.dialog {
+                    Some(Dialog::Connect(dlg)) => dlg.selected.clone(),
+                    _ => None,
+                };
+                if let Some(endpoint) = endpoint {
+                    return self.connect_endpoint(endpoint);
+                }
+            }
+            Message::ConnectSubmitManual => {
+                let parsed = match &self.dialog {
+                    Some(Dialog::Connect(dlg)) => dlg.manual_endpoint(),
+                    _ => return Task::none(),
+                };
+                match parsed {
+                    Ok(endpoint) => return self.connect_endpoint(endpoint),
+                    Err(error) => {
+                        if let Some(Dialog::Connect(dlg)) = &mut self.dialog {
+                            dlg.error = Some(error);
+                        }
+                    }
+                }
+            }
+
+            // ---------- VMUs tab ----------
+            Message::RefreshSlots => {
+                let Some(console) = self.active_console_mut() else {
+                    return Task::none();
+                };
+                console.cancel_prefetch();
+                let id = console.id;
+                let mut endpoint = console.endpoint.clone();
+                return self.work("Scanning connected VMUs…", move || {
+                    let slots = match vmu_ops::query_slots_info(&mut endpoint, true) {
+                        Ok(slots) => slots,
+                        Err(err) if err.contains("does not support VMU slot overviews") => {
+                            let mut fallback = console::empty_slots();
+                            let present = crate::query_slots(&mut endpoint, "")?;
+                            for slot in present {
+                                fallback[console::slot_index(slot)] = SlotInfo::ready_legacy(slot);
+                            }
+                            fallback
+                        }
+                        Err(err) => return Err(err),
+                    };
+                    Ok(Outcome::SlotsInfo { id, slots })
+                });
+            }
+            Message::OpenVmuSlot(slot) => {
+                let Some(console) = self.active_console_mut() else {
+                    return Task::none();
+                };
+                let id = console.id;
+                let mut endpoint = console.endpoint.clone();
+                let app = console.slot_info(slot).appearance;
+                let cached = console.catalogs[slot_index(slot)].is_some();
+                console.active_slot = Some(slot);
+                console.vmu_view = VmuSubView::Files;
+                console.vmu_right_pane = VmuRightPane::Details;
+                console.selected_files.clear();
+                console.inspected_file = None;
+                console.sync_customize_from_appearance(app);
+                console.prioritize_slot_prefetch(slot);
+                if cached {
+                    return self.pump_prefetch();
+                }
+                return self.work("Reading VMU files…", move || {
+                    let catalog = vmu_ops::list_rich_with_icons(&mut endpoint, slot)?;
+                    Ok(Outcome::CatalogLoaded {
+                        id,
+                        slot,
+                        slots: None,
+                        catalog,
+                        invalidate_details: false,
+                    })
+                });
+            }
+            Message::OpenVmuUpload(slot) => {
+                let Some(console) = self.active_console_mut() else {
+                    return Task::none();
+                };
+                let id = console.id;
+                let mut endpoint = console.endpoint.clone();
+                let app = console.slot_info(slot).appearance;
+                let cached = console.catalogs[slot_index(slot)].is_some();
+                console.active_slot = Some(slot);
+                console.vmu_view = VmuSubView::Files;
+                console.vmu_right_pane = VmuRightPane::Upload;
+                console.selected_files.clear();
+                console.inspected_file = None;
+                console.sync_customize_from_appearance(app);
+                console.prioritize_slot_prefetch(slot);
+                if cached {
+                    return self.pump_prefetch();
+                }
+                return self.work("Reading VMU files…", move || {
+                    let catalog = vmu_ops::list_rich_with_icons(&mut endpoint, slot)?;
+                    Ok(Outcome::CatalogLoaded {
+                        id,
+                        slot,
+                        slots: None,
+                        catalog,
+                        invalidate_details: false,
+                    })
+                });
+            }
+            Message::BackToVmuGrid => {
+                if let Some(console) = self.active_console_mut() {
+                    console.vmu_view = VmuSubView::Grid;
+                    console.customize_slot = None;
+                }
+            }
+            Message::RefreshFiles => return self.refresh_active_files(),
+            Message::InspectFile(index) => {
+                let Some(console) = self.active_console_mut() else {
+                    return Task::none();
+                };
+                let Some(slot) = console.active_slot else {
+                    return Task::none();
+                };
+                let Some(raw_name) = console
+                    .active_catalog()
+                    .and_then(|c| c.files.get(index))
+                    .map(|f| f.raw_name)
+                else {
+                    return Task::none();
+                };
+                console.inspected_file = Some(index);
+                console.vmu_right_pane = VmuRightPane::Details;
+                if console.details_cache.contains_key(&(slot, raw_name)) {
+                    return Task::none();
+                }
+                let id = console.id;
+                let mut endpoint = console.endpoint.clone();
+                return self.work("Reading VMS file details…", move || {
+                    vmu_ops::read_details(&mut endpoint, slot, Some(raw_name))
+                        .map(|details| Outcome::FileDetails { id, slot, details })
+                });
+            }
+            Message::SaveArtAs(target) => {
+                let Some(console) = self.active_console() else {
+                    return Task::none();
+                };
+                let Some(details) = console.active_file_details() else {
+                    return Task::none();
+                };
+                let (title, default_name, frames, frame, anim_speed, prefer_gif) = match target {
+                    SaveArtTarget::Icon {
+                        frame,
+                        animated_gif,
+                    } => {
+                        if details.icons.is_empty() {
+                            return Task::none();
+                        }
+                        let ext = if animated_gif { "gif" } else { "png" };
+                        let title = if animated_gif {
+                            "Save Animated VMU Icon"
+                        } else {
+                            "Save VMU Icon"
+                        };
+                        (
+                            title,
+                            vmu_ops::default_art_filename(&details.file.display_name, "icon", ext),
+                            details.icons.clone(),
+                            frame,
+                            details.icon_anim_speed,
+                            animated_gif,
+                        )
+                    }
+                    SaveArtTarget::Eyecatch => {
+                        let Some(eye) = &details.eyecatch else {
+                            return Task::none();
+                        };
+                        (
+                            "Save VMS Eyecatch",
+                            vmu_ops::default_art_filename(
+                                &details.file.display_name,
+                                "eyecatch",
+                                "png",
+                            ),
+                            vec![eye.clone()],
+                            0,
+                            0,
+                            false,
+                        )
+                    }
+                };
+                self.busy = Some("Choosing image destination…");
+                return Task::perform(
+                    async move {
+                        let mut dlg = rfd::AsyncFileDialog::new()
+                            .set_title(title)
+                            .set_file_name(default_name);
+                        if prefer_gif {
+                            dlg = dlg
+                                .add_filter("Animated GIF", &["gif"])
+                                .add_filter("PNG Image", &["png"]);
+                        } else {
+                            dlg = dlg
+                                .add_filter("PNG Image", &["png"])
+                                .add_filter("GIF Image", &["gif"])
+                                .add_filter("BMP Image", &["bmp"])
+                                .add_filter("WebP Image", &["webp"])
+                                .add_filter("JPEG Image", &["jpg", "jpeg"]);
+                        }
+                        let path = dlg.save_file().await.map(|f| f.path().to_owned());
+                        (path, frames, frame, anim_speed)
+                    },
+                    |(path, frames, frame, anim_speed)| Message::SaveArtChosen {
+                        path,
+                        frames,
+                        frame,
+                        anim_speed,
+                    },
+                );
+            }
+            Message::SaveArtChosen {
+                path,
+                frames,
+                frame,
+                anim_speed,
+            } => {
+                self.busy = None;
+                let Some(path) = path else {
+                    return self.pump_prefetch();
+                };
+                match vmu_ops::save_image(&path, &frames, frame, anim_speed) {
+                    Ok(()) => {
+                        let label = path
+                            .file_name()
+                            .map(|n| n.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| path.display().to_string());
+                        self.status(format!("Saved {label}."), false);
+                    }
+                    Err(error) => self.status(error, true),
+                }
+                return self.pump_prefetch();
+            }
+            Message::SelectVmuRightPane(pane) => {
+                if let Some(console) = self.active_console_mut() {
+                    console.vmu_right_pane = pane;
+                }
+            }
+            Message::ToggleMarkFile(index, checked) => {
+                if let Some(console) = self.active_console_mut() {
+                    if checked {
+                        if !console.selected_files.contains(&index) {
+                            console.selected_files.push(index);
+                        }
+                    } else {
+                        console.selected_files.retain(|&i| i != index);
+                    }
+                }
+            }
+            Message::MarkAllFiles(all) => {
+                if let Some(console) = self.active_console_mut() {
+                    if all {
+                        let count = console.active_catalog().map_or(0, |c| c.files.len());
+                        console.selected_files = (0..count).collect();
+                    } else {
+                        console.selected_files.clear();
+                    }
+                }
+            }
+            Message::RequestDeleteFiles { all } => {
+                let Some(console) = self.active_console() else {
+                    return Task::none();
+                };
+                let Some(slot) = console.active_slot else {
+                    return Task::none();
+                };
+                let Some(catalog) = console.active_catalog() else {
+                    return Task::none();
+                };
+                let files: Vec<RichFile> = if all {
+                    catalog.files.clone()
+                } else {
+                    console
+                        .selected_files
+                        .iter()
+                        .filter_map(|&i| catalog.files.get(i).cloned())
+                        .collect()
+                };
+                if files.is_empty() {
+                    self.status("Select at least one file to delete.", true);
+                    return Task::none();
+                }
+                self.confirm = Some(Confirmation::DeleteFiles {
+                    id: console.id,
+                    slot,
+                    files,
+                    all,
+                });
+            }
+            Message::RequestFormatVmu(slot) => {
+                if let Some(console) = self.active_console() {
+                    self.confirm = Some(Confirmation::FormatVmu {
+                        id: console.id,
+                        slot,
+                    });
+                }
+            }
+            Message::OpenCustomizeVmu(slot) => {
+                let Some(console) = self.active_console_mut() else {
+                    return Task::none();
+                };
+                let id = console.id;
+                let app = console.slot_info(slot).appearance;
+                console.customize_slot = Some(slot);
+                console.vmu_view = VmuSubView::Customize;
+                console.sync_customize_from_appearance(app);
+                return self.fetch_bios_icon_if_needed(id, app.icon_shape);
+            }
+            Message::VmuShapeChoice(choice) => {
+                let mut fetch = None;
+                if let Some(console) = self.active_console_mut() {
+                    console.customize_shape_choice = Some(choice.clone());
+                    let num = choice
+                        .strip_prefix('#')
+                        .and_then(|rest| rest.split_whitespace().next())
+                        .and_then(|s| s.parse::<u8>().ok());
+                    if let (Some(shape), Some(app)) = (num, console.customize_appearance.as_mut()) {
+                        app.icon_shape = shape;
+                        fetch = Some((console.id, shape));
+                    }
+                }
+                if let Some((id, shape)) = fetch {
+                    return self.fetch_bios_icon_if_needed(id, shape);
+                }
+            }
+            Message::VmuColorPreset(name) => {
+                if let Some(console) = self.active_console_mut() {
+                    if let Some(preset) = vmu_icon::COLOR_PRESETS.iter().find(|p| p.name == name) {
+                        if let Some(app) = console.customize_appearance.as_mut() {
+                            app.use_custom_color = preset.use_custom_color;
+                            app.red = preset.red;
+                            app.green = preset.green;
+                            app.blue = preset.blue;
+                            app.alpha = preset.alpha;
+                        }
+                        console.customize_color_input = if preset.use_custom_color {
+                            format!("#{:02X}{:02X}{:02X}", preset.red, preset.green, preset.blue)
+                        } else {
+                            "default".into()
+                        };
+                    }
+                }
+            }
+            Message::VmuColorInput(value) => {
+                if let Some(console) = self.active_console_mut() {
+                    console.customize_color_input = value.clone();
+                    if let (Ok(spec), Some(app)) = (
+                        vmu_icon::parse_color(&value),
+                        console.customize_appearance.as_mut(),
+                    ) {
+                        match spec {
+                            vmu_icon::ColorSpec::Default => {
+                                app.use_custom_color = false;
+                                app.red = 0;
+                                app.green = 0;
+                                app.blue = 0;
+                                app.alpha = 0;
+                            }
+                            vmu_icon::ColorSpec::Rgba(r, g, b, a) => {
+                                app.use_custom_color = true;
+                                app.red = r;
+                                app.green = g;
+                                app.blue = b;
+                                app.alpha = a.unwrap_or(vmu_icon::DEFAULT_ALPHA);
+                            }
+                        }
+                    }
+                }
+            }
+            Message::VmuClearIconData(clear) => {
+                if let Some(console) = self.active_console_mut() {
+                    console.customize_clear_icondata = clear;
+                }
+            }
+            Message::VmuInvertLcd(invert) => {
+                if let Some(console) = self.active_console_mut() {
+                    console.vmu_invert_lcd = invert;
+                }
+            }
+            Message::ApplyVmuAppearance => {
+                let Some(console) = self.active_console() else {
+                    return Task::none();
+                };
+                let Some(slot) = console.customize_slot.or(console.active_slot) else {
+                    return Task::none();
+                };
+                let Some(mut app) = console.customize_appearance else {
+                    return Task::none();
+                };
+                let clear_icondata = console.customize_clear_icondata;
+                let color_text = console.customize_color_input.trim().to_owned();
+                if !color_text.is_empty() {
+                    match vmu_icon::parse_color(&color_text) {
+                        Ok(vmu_icon::ColorSpec::Default) => {
+                            app.use_custom_color = false;
+                            app.red = 0;
+                            app.green = 0;
+                            app.blue = 0;
+                            app.alpha = 0;
+                        }
+                        Ok(vmu_icon::ColorSpec::Rgba(r, g, b, a)) => {
+                            app.use_custom_color = true;
+                            app.red = r;
+                            app.green = g;
+                            app.blue = b;
+                            app.alpha = a.unwrap_or(if app.use_custom_color && app.alpha > 0 {
+                                app.alpha
+                            } else {
+                                vmu_icon::DEFAULT_ALPHA
+                            });
+                        }
+                        Err(error) => {
+                            self.status(error, true);
+                            return Task::none();
+                        }
+                    }
+                }
+                let id = console.id;
+                let mut endpoint = console.endpoint.clone();
+                if clear_icondata {
+                    if let Some(c) = self.console_by_id_mut(id) {
+                        c.cancel_prefetch();
+                    }
+                }
+                return self.work("Saving VMU icon & color…", move || {
+                    let updated =
+                        vmu_icon::set_appearance(&mut endpoint, slot, &app, clear_icondata)?;
+                    let slots = vmu_ops::query_slots_info(&mut endpoint, true).ok();
+                    let catalog = if clear_icondata {
+                        vmu_ops::list_rich_with_icons(&mut endpoint, slot).ok()
+                    } else {
+                        None
+                    };
+                    Ok(Outcome::AppearanceUpdated {
+                        id,
+                        slot,
+                        message: format!(
+                            "{slot}: saved icon #{} ({}) and {}.",
+                            updated.icon_shape,
+                            updated.shape_name(),
+                            updated.color_summary()
+                        ),
+                        appearance: Some(updated),
+                        slots,
+                        catalog,
+                    })
+                });
+            }
+            Message::BrowseCustomIcon => {
+                self.busy = Some("Choosing custom VMU icon image…");
                 return Task::perform(
                     async {
                         rfd::AsyncFileDialog::new()
-                            .set_title("Choose VMS files")
-                            .add_filter("VMU files", &["vms"])
+                            .set_title("Choose an image (PNG, JPEG, GIF, BMP, WebP, ICO, PPM) or ICONDATA_VMS")
+                            .add_filter(
+                                "Images & VMU icons",
+                                &["png", "jpg", "jpeg", "gif", "bmp", "webp", "ico", "ppm", "pgm", "vms"],
+                            )
+                            .pick_file()
+                            .await
+                            .map(|file| file.path().to_owned())
+                    },
+                    Message::CustomIconChosen,
+                );
+            }
+            Message::CustomIconChosen(path) => {
+                self.busy = None;
+                let Some(path) = path else {
+                    return self.pump_prefetch();
+                };
+                let Some(console) = self.active_console_mut() else {
+                    return Task::none();
+                };
+                let Some(slot) = console.customize_slot.or(console.active_slot) else {
+                    return Task::none();
+                };
+                console.cancel_prefetch();
+                let id = console.id;
+                let mut endpoint = console.endpoint.clone();
+                let invert_lcd = console.vmu_invert_lcd;
+                return self.work("Converting & uploading custom VMU icon…", move || {
+                    let options = vmu_icon::IconOptions {
+                        invert_lcd,
+                        ..vmu_icon::IconOptions::default()
+                    };
+                    let icondata = vmu_icon::load_icon_file(&path, &options)?;
+                    let message = vmu_icon::push_custom_icon(&mut endpoint, slot, &icondata)?;
+                    let appearance = vmu_icon::query_appearance(&mut endpoint, slot).ok();
+                    let slots = vmu_ops::query_slots_info(&mut endpoint, true).ok();
+                    let catalog = vmu_ops::list_rich_with_icons(&mut endpoint, slot).ok();
+                    Ok(Outcome::AppearanceUpdated {
+                        id,
+                        slot,
+                        message,
+                        appearance,
+                        slots,
+                        catalog,
+                    })
+                });
+            }
+            Message::ClearCustomIconNow => {
+                let Some(console) = self.active_console_mut() else {
+                    return Task::none();
+                };
+                let Some(slot) = console.customize_slot.or(console.active_slot) else {
+                    return Task::none();
+                };
+                let Some(app) = console.customize_appearance else {
+                    return Task::none();
+                };
+                console.cancel_prefetch();
+                let id = console.id;
+                let mut endpoint = console.endpoint.clone();
+                return self.work("Removing ICONDATA_VMS…", move || {
+                    let updated = vmu_icon::set_appearance(&mut endpoint, slot, &app, true)?;
+                    let slots = vmu_ops::query_slots_info(&mut endpoint, true).ok();
+                    let catalog = vmu_ops::list_rich_with_icons(&mut endpoint, slot).ok();
+                    Ok(Outcome::AppearanceUpdated {
+                        id,
+                        slot,
+                        message: format!("{slot}: removed custom ICONDATA_VMS."),
+                        appearance: Some(updated),
+                        slots,
+                        catalog,
+                    })
+                });
+            }
+
+            // ---------- Copy / Move dialog ----------
+            Message::OpenTransferDialog {
+                move_files,
+                all_files,
+            } => {
+                let Some(console) = self.active_console() else {
+                    return Task::none();
+                };
+                let Some(source_slot) = console.active_slot else {
+                    return Task::none();
+                };
+                let Some(catalog) = console.active_catalog() else {
+                    return Task::none();
+                };
+                let files: Vec<RichFile> = if all_files {
+                    catalog.files.clone()
+                } else {
+                    console
+                        .selected_files
+                        .iter()
+                        .filter_map(|&i| catalog.files.get(i).cloned())
+                        .collect()
+                };
+                if files.is_empty() {
+                    self.status(
+                        if all_files {
+                            "This VMU has no files to copy."
+                        } else {
+                            "Select at least one file first."
+                        },
+                        true,
+                    );
+                    return Task::none();
+                }
+                let default_dest = console
+                    .readable_slots()
+                    .into_iter()
+                    .find(|&s| s != source_slot)
+                    .unwrap_or_else(|| {
+                        all_slots()
+                            .into_iter()
+                            .find(|&s| s != source_slot)
+                            .unwrap()
+                    });
+                self.dialog = Some(Dialog::Transfer(TransferDialog::new(
+                    console.id,
+                    console.label(),
+                    source_slot,
+                    default_dest,
+                    files,
+                    all_files,
+                    move_files,
+                )));
+                return self.start_transfer_scan();
+            }
+            Message::TransferScan => return self.start_transfer_scan(),
+            Message::TransferPickTarget(choice) => {
+                let other_console_default = match &choice {
+                    TransferTargetChoice::Connected { id, .. } => self.console_by_id(*id).map(|c| {
+                        let readable = c.readable_slots();
+                        readable
+                    }),
+                    _ => None,
+                };
+                if let Some(Dialog::Transfer(dlg)) = &mut self.dialog {
+                    let same = matches!(
+                        &choice,
+                        TransferTargetChoice::Connected { id, .. } if *id == dlg.source_id
+                    );
+                    dlg.target = choice;
+                    dlg.error = None;
+                    if let Some(readable) = other_console_default {
+                        if let Some(first) = readable
+                            .into_iter()
+                            .find(|&s| !same || s != dlg.source_slot)
+                        {
+                            dlg.dest_slot = first;
+                        }
+                    } else if same && dlg.dest_slot == dlg.source_slot {
+                        dlg.dest_slot = all_slots()
+                            .into_iter()
+                            .find(|&s| s != dlg.source_slot)
+                            .unwrap();
+                    }
+                }
+            }
+            Message::TransferManualTransport(t) => {
+                if let Some(Dialog::Transfer(dlg)) = &mut self.dialog {
+                    dlg.manual_transport = t;
+                    dlg.error = None;
+                }
+            }
+            Message::TransferHostInput(v) => {
+                if let Some(Dialog::Transfer(dlg)) = &mut self.dialog {
+                    dlg.host = v;
+                    dlg.error = None;
+                }
+            }
+            Message::TransferPortInput(v) => {
+                if let Some(Dialog::Transfer(dlg)) = &mut self.dialog {
+                    if v.bytes().all(|b| b.is_ascii_digit()) && v.len() <= 5 {
+                        dlg.port = v;
+                    }
+                }
+            }
+            Message::TransferSerialInput(v) => {
+                if let Some(Dialog::Transfer(dlg)) = &mut self.dialog {
+                    dlg.serial_device = v;
+                    dlg.error = None;
+                }
+            }
+            Message::TransferPickDestSlot(slot) => {
+                if let Some(Dialog::Transfer(dlg)) = &mut self.dialog {
+                    dlg.dest_slot = slot;
+                    dlg.error = None;
+                }
+            }
+            Message::TransferToggleReplace(replace) => {
+                if let Some(Dialog::Transfer(dlg)) = &mut self.dialog {
+                    dlg.replace = replace;
+                }
+            }
+            Message::TransferSubmit => {
+                let Some(Dialog::Transfer(dlg)) = &self.dialog else {
+                    return Task::none();
+                };
+                let Some(src_console) = self.console_by_id(dlg.source_id) else {
+                    return Task::none();
+                };
+                let src_id = dlg.source_id;
+                let src_slot = dlg.source_slot;
+                let dst_slot = dlg.dest_slot;
+                let files = dlg.files.clone();
+                let all_files = dlg.all_files;
+                let move_files = dlg.move_files;
+                let replace = dlg.replace;
+                let mut src_ep = src_console.endpoint.clone();
+
+                let dest_spec: Result<(Option<ConsoleId>, Option<Endpoint>), String> =
+                    match &dlg.target {
+                        TransferTargetChoice::Connected { id, .. } if *id == src_id => {
+                            if dst_slot == src_slot {
+                                Err("Choose a different destination VMU slot.".into())
+                            } else {
+                                Ok((Some(src_id), None))
+                            }
+                        }
+                        TransferTargetChoice::Connected { id, .. } => self
+                            .console_by_id(*id)
+                            .map(|c| (Some(*id), Some(c.endpoint.clone())))
+                            .ok_or_else(|| "Destination console is no longer connected.".to_owned()),
+                        TransferTargetChoice::Discovered(ep) => Ok((None, Some(ep.clone()))),
+                        TransferTargetChoice::Manual => {
+                            dlg.manual_endpoint().map(|ep| (None, Some(ep)))
+                        }
+                    };
+                let (dest_id, dest_ep) = match dest_spec {
+                    Ok(pair) => pair,
+                    Err(error) => {
+                        if let Some(Dialog::Transfer(dlg)) = &mut self.dialog {
+                            dlg.error = Some(error);
+                        }
+                        return Task::none();
+                    }
+                };
+                if let Some(Dialog::Transfer(dlg)) = &mut self.dialog {
+                    dlg.busy = true;
+                    dlg.error = None;
+                }
+                self.status(
+                    if move_files {
+                        "Moving VMU files…"
+                    } else {
+                        "Copying VMU files…"
+                    },
+                    false,
+                );
+                if let Some(c) = self.console_by_id_mut(src_id) {
+                    c.cancel_prefetch();
+                }
+                if let Some(did) = dest_id.filter(|&d| d != src_id) {
+                    if let Some(c) = self.console_by_id_mut(did) {
+                        c.cancel_prefetch();
+                    }
+                }
+                return Self::work_background(move || {
+                    let mut dest_refresh = None;
+                    let mut catalogs = Vec::new();
+                    let message = if let Some(mut dst_ep) = dest_ep {
+                        let msg = vmu_ops::transfer_cross_console(
+                            &mut src_ep,
+                            src_slot,
+                            &mut dst_ep,
+                            dst_slot,
+                            &files,
+                            move_files,
+                            replace,
+                        )?;
+                        if let Some(did) = dest_id.filter(|&d| d != src_id) {
+                            if let Ok(dslots) = vmu_ops::query_slots_info(&mut dst_ep, true) {
+                                let dcat = vmu_ops::list_rich_with_icons(&mut dst_ep, dst_slot)
+                                    .ok()
+                                    .map(|c| (dst_slot, c));
+                                dest_refresh = Some((did, dslots, dcat));
+                            }
+                        }
+                        if move_files {
+                            if let Ok(cat) = vmu_ops::list_rich_with_icons(&mut src_ep, src_slot) {
+                                catalogs.push((src_slot, cat));
+                            }
+                        }
+                        msg
+                    } else {
+                        let names: Vec<[u8; 12]> = files.iter().map(|f| f.raw_name).collect();
+                        let op = if move_files {
+                            ManageOp::Move
+                        } else {
+                            ManageOp::Copy
+                        };
+                        let msg = vmu_ops::manage_same_console(
+                            &mut src_ep,
+                            src_slot,
+                            Some(dst_slot),
+                            op,
+                            &names,
+                            all_files,
+                            replace,
+                        )?;
+                        if move_files || dst_slot == src_slot {
+                            if let Ok(cat) = vmu_ops::list_rich_with_icons(&mut src_ep, src_slot) {
+                                catalogs.push((src_slot, cat));
+                            }
+                        }
+                        if dst_slot != src_slot {
+                            if let Ok(cat) = vmu_ops::list_rich_with_icons(&mut src_ep, dst_slot) {
+                                catalogs.push((dst_slot, cat));
+                            }
+                        }
+                        msg
+                    };
+                    let slots = vmu_ops::query_slots_info(&mut src_ep, true).ok();
+                    Ok(Outcome::VmuMutated {
+                        id: src_id,
+                        message,
+                        slots,
+                        catalogs,
+                        dest_refresh,
+                    })
+                });
+            }
+
+            // ---------- Upload / Download .vms ----------
+            Message::MarkBatchSlot(slot, checked) => {
+                if let Some(console) = self.active_console_mut() {
+                    if checked {
+                        if !console.batch_slots.contains(&slot) {
+                            console.batch_slots.push(slot);
+                        }
+                    } else {
+                        console.batch_slots.retain(|&s| s != slot);
+                    }
+                }
+            }
+            Message::BrowseUploads => {
+                self.busy = Some("Choosing VMS files…");
+                return Task::perform(
+                    async {
+                        rfd::AsyncFileDialog::new()
+                            .set_title("Choose VMS files to upload")
+                            .add_filter("Dreamcast VMS", &["vms"])
                             .pick_files()
                             .await
+                            .map(|files| files.into_iter().map(|f| f.path().to_owned()).collect())
                             .unwrap_or_default()
-                            .into_iter()
-                            .map(|file| file.path().to_owned())
-                            .collect()
                     },
                     Message::UploadsChosen,
                 );
             }
             Message::UploadsChosen(paths) => {
                 self.busy = None;
-                for path in paths {
-                    let slot =
-                        self.slots.iter().copied().find(|&slot| {
-                            !self.uploads.iter().any(|upload| upload.slot == Some(slot))
+                if let Some(console) = self.active_console_mut() {
+                    let default_slot = console.active_slot;
+                    for path in paths {
+                        if console.uploads.len() >= MAX_VMUS {
+                            break;
+                        }
+                        console.uploads.push(Upload {
+                            path,
+                            slot: default_slot,
                         });
-                    self.uploads.push(Upload { path, slot });
+                    }
+                    if console.uploads.len() > 1 {
+                        console.upload_name.clear();
+                    }
                 }
             }
             Message::UploadSlot(index, slot) => {
-                if let Some(upload) = self.uploads.get_mut(index) {
-                    upload.slot = Some(slot);
+                if let Some(console) = self.active_console_mut() {
+                    if let Some(upload) = console.uploads.get_mut(index) {
+                        upload.slot = Some(slot);
+                    }
                 }
             }
             Message::RemoveUpload(index) => {
-                self.uploads.remove(index);
+                if let Some(console) = self.active_console_mut() {
+                    if index < console.uploads.len() {
+                        console.uploads.remove(index);
+                    }
+                }
             }
-            Message::UploadData(data) => self.upload_data = data,
-            Message::UploadReplace(replace) => self.upload_replace = replace,
-            Message::UploadName(name) => self.upload_name = name,
-            Message::Upload => {
-                let Some(endpoint) = self.endpoint.clone() else {
+            Message::UploadData(data) => {
+                if let Some(console) = self.active_console_mut() {
+                    console.upload_data = data;
+                }
+            }
+            Message::UploadReplace(replace) => {
+                if let Some(console) = self.active_console_mut() {
+                    console.upload_replace = replace;
+                }
+            }
+            Message::UploadName(name) => {
+                if let Some(console) = self.active_console_mut() {
+                    console.upload_name = name;
+                }
+            }
+            Message::UploadRun => {
+                let Some(console) = self.active_console() else {
                     return Task::none();
                 };
-                if self.uploads.iter().any(|upload| upload.slot.is_none()) {
-                    self.status("Assign every upload to an available VMU slot.", true);
+                if console.uploads.is_empty() {
                     return Task::none();
                 }
-                if self.uploads.iter().enumerate().any(|(index, upload)| {
-                    self.uploads[..index]
-                        .iter()
-                        .any(|other| other.slot == upload.slot)
-                }) {
-                    self.status("Assign each queued upload to a different VMU slot.", true);
-                    return Task::none();
-                }
-                let uploads = self.uploads.clone();
-                let displayed_slot = self.slot;
-                let data = self.upload_data;
-                let replace = self.upload_replace;
-                let name = if uploads.len() == 1 && !self.upload_name.is_empty() {
-                    Some(self.upload_name.clone())
+                let id = console.id;
+                let mut endpoint = console.endpoint.clone();
+                let active_slot = console.active_slot;
+                let uploads = console.uploads.clone();
+                let data = console.upload_data;
+                let replace = console.upload_replace;
+                let name = (uploads.len() == 1 && !console.upload_name.trim().is_empty())
+                    .then(|| console.upload_name.trim().to_owned());
+                let available: Vec<Slot> = if console.batch_slots.is_empty() {
+                    console.readable_slots()
                 } else {
-                    None
+                    console.batch_slots.clone()
                 };
-                return self.work("Uploading VMU files…", move || {
-                    let mut results = Vec::new();
+                let mut targets = Vec::with_capacity(uploads.len());
+                let mut used = Vec::new();
+                for upload in &uploads {
+                    let chosen = upload
+                        .slot
+                        .or(active_slot)
+                        .or_else(|| available.iter().copied().find(|s| !used.contains(s)));
+                    let Some(slot) = chosen else {
+                        self.status("Assign a readable VMU slot to every staged upload.", true);
+                        return Task::none();
+                    };
+                    if uploads.len() > 1 && used.contains(&slot) && active_slot.is_none() {
+                        self.status(format!("Multiple uploads target {slot}."), true);
+                        return Task::none();
+                    }
+                    used.push(slot);
+                    targets.push(slot);
+                }
+                if let Some(c) = self.console_by_id_mut(id) {
+                    c.cancel_prefetch();
+                }
+                return self.work("Uploading VMS file(s)…", move || {
                     let mut remaining = Vec::new();
-                    for upload in uploads {
-                        let slot = upload.slot.unwrap();
+                    let mut touched = Vec::new();
+                    let mut last_error = None;
+                    let mut ok_count = 0usize;
+                    for (upload, slot) in uploads.into_iter().zip(targets) {
                         match desktop::push(
                             &endpoint,
                             slot,
@@ -696,158 +1700,480 @@ impl App {
                             replace,
                             name.as_deref(),
                         ) {
-                            Ok(message) => results.push(format!("{slot}: {message}")),
-                            Err(error) => {
-                                results.push(format!("{slot}: {error}"));
+                            Ok(_) => {
+                                ok_count += 1;
+                                if !touched.contains(&slot) {
+                                    touched.push(slot);
+                                }
+                            }
+                            Err(err) => {
+                                last_error = Some(format!("{slot}: {err}"));
                                 remaining.push(upload);
                             }
                         }
                     }
-                    let files =
-                        displayed_slot.and_then(|slot| desktop::list_files(&endpoint, slot).ok());
+                    let slots = vmu_ops::query_slots_info(&mut endpoint, true).ok();
+                    let mut catalogs = Vec::new();
+                    for slot in touched {
+                        if let Ok(cat) = vmu_ops::list_rich_with_icons(&mut endpoint, slot) {
+                            catalogs.push((slot, cat));
+                        }
+                    }
+                    let message = if remaining.is_empty() {
+                        format!("Uploaded {ok_count} VMS file(s).")
+                    } else {
+                        format!(
+                            "Uploaded {ok_count}, {} failed ({}).",
+                            remaining.len(),
+                            last_error.unwrap_or_default()
+                        )
+                    };
                     Ok(Outcome::Uploaded {
-                        message: results.join(" · "),
+                        id,
+                        message,
                         remaining,
-                        files,
+                        slots,
+                        catalogs,
                     })
                 });
             }
-            Message::DownloadFiles | Message::DownloadInstalled => {
-                let installed = matches!(message, Message::DownloadInstalled);
-                let default_name = if installed && self.batch_slots.len() == 1 {
-                    Some(format!("game-{}.vms", self.batch_slots[0]))
-                } else if !installed && self.selected_files.len() == 1 {
-                    self.files
-                        .get(self.selected_files[0])
-                        .map(|file| safe_filename(file).to_string_lossy().into_owned())
-                } else {
-                    None
+            Message::DownloadSelected => {
+                let Some(console) = self.active_console() else {
+                    return Task::none();
                 };
-                let single = default_name.is_some();
+                if console.selected_files.is_empty() {
+                    return Task::none();
+                }
+                let multiple = console.selected_files.len() > 1;
+                let default_name = (!multiple)
+                    .then(|| {
+                        console
+                            .active_catalog()
+                            .and_then(|c| c.files.get(console.selected_files[0]))
+                            .map(|f| crate::files::default_output(&f.raw_name))
+                    })
+                    .flatten();
                 self.busy = Some("Choosing download destination…");
                 return Task::perform(
                     async move {
-                        let dialog = rfd::AsyncFileDialog::new();
-                        let path = match default_name {
-                            Some(name) => {
-                                dialog
-                                    .set_title("Save VMU file")
-                                    .add_filter("VMU file", &["vms"])
-                                    .set_file_name(name)
-                                    .save_file()
-                                    .await
+                        let path = if multiple {
+                            rfd::AsyncFileDialog::new()
+                                .set_title("Choose folder for downloaded VMS files")
+                                .pick_folder()
+                                .await
+                                .map(|f| f.path().to_owned())
+                        } else {
+                            let mut dlg = rfd::AsyncFileDialog::new()
+                                .set_title("Save VMS file")
+                                .add_filter("Dreamcast VMS", &["vms"]);
+                            if let Some(name) = default_name {
+                                dlg = dlg.set_file_name(name.to_string_lossy());
                             }
-                            None => {
-                                dialog
-                                    .set_title("Save VMU files into this folder")
-                                    .pick_folder()
-                                    .await
-                            }
+                            dlg.save_file().await.map(|f| f.path().to_owned())
                         };
-                        path.map(|path| path.path().to_owned())
+                        (path, multiple, false)
                     },
-                    move |path| Message::DownloadChosen(path, installed, single),
+                    |(path, multiple, installed)| {
+                        Message::DownloadChosen(path, multiple, installed)
+                    },
                 );
             }
-            Message::DownloadChosen(folder, installed, single) => {
-                self.busy = None;
-                let (Some(folder), Some(endpoint)) = (folder, self.endpoint.clone()) else {
+            Message::DownloadInstalled => {
+                let Some(console) = self.active_console() else {
                     return Task::none();
                 };
-                let downloads: Vec<(Slot, Option<[u8; 12]>, PathBuf)> = if installed {
-                    self.batch_slots
-                        .iter()
-                        .map(|&slot| {
-                            (
-                                slot,
-                                None,
-                                if single {
-                                    folder.clone()
-                                } else {
-                                    folder.join(format!("game-{slot}.vms"))
-                                },
-                            )
-                        })
-                        .collect()
-                } else {
-                    let Some(slot) = self.slot else {
+                let multiple = console.vmu_view == VmuSubView::Grid && console.batch_slots.len() > 1;
+                self.busy = Some("Choosing download destination…");
+                return Task::perform(
+                    async move {
+                        let path = if multiple {
+                            rfd::AsyncFileDialog::new()
+                                .set_title("Choose folder for installed VMU games")
+                                .pick_folder()
+                                .await
+                                .map(|f| f.path().to_owned())
+                        } else {
+                            rfd::AsyncFileDialog::new()
+                                .set_title("Save installed VMU game")
+                                .add_filter("Dreamcast VMS", &["vms"])
+                                .set_file_name("GAME.vms")
+                                .save_file()
+                                .await
+                                .map(|f| f.path().to_owned())
+                        };
+                        (path, multiple, true)
+                    },
+                    |(path, multiple, installed)| {
+                        Message::DownloadChosen(path, multiple, installed)
+                    },
+                );
+            }
+            Message::DownloadChosen(path, multiple, installed) => {
+                self.busy = None;
+                let Some(path) = path else {
+                    return self.pump_prefetch();
+                };
+                let Some(console) = self.active_console() else {
+                    return Task::none();
+                };
+                let endpoint = console.endpoint.clone();
+                if installed {
+                    let slots: Vec<Slot> = if multiple {
+                        console.batch_slots.clone()
+                    } else if let Some(slot) = console.active_slot.or_else(|| console.batch_slots.first().copied()) {
+                        vec![slot]
+                    } else {
                         return Task::none();
                     };
-                    self.selected_files
-                        .iter()
-                        .filter_map(|&index| {
-                            let file = self.files.get(index)?;
-                            Some((
-                                slot,
-                                Some(file.name),
-                                if single {
-                                    folder.clone()
-                                } else {
-                                    folder.join(safe_filename(file))
-                                },
-                            ))
-                        })
-                        .collect()
-                };
-                return self.work("Downloading VMU files…", move || {
-                    let mut results = Vec::new();
-                    let mut errors = 0;
-                    for (slot, name, path) in downloads {
-                        match desktop::pull(&endpoint, slot, name, &path) {
-                            Ok(path) => results.push(format!("{slot}: {}", path.display())),
-                            Err(error) => {
-                                errors += 1;
-                                results.push(format!("{slot}: {error}"));
-                            }
+                    return self.work("Downloading installed VMU game(s)…", move || {
+                        let mut saved = 0usize;
+                        for slot in slots {
+                            let dest = if multiple {
+                                path.join(format!("{slot}_GAME.vms"))
+                            } else {
+                                path.clone()
+                            };
+                            desktop::pull(&endpoint, slot, None, &dest)?;
+                            saved += 1;
                         }
+                        Ok(Outcome::Downloaded(format!(
+                            "Downloaded {saved} installed VMU game(s)."
+                        )))
+                    });
+                }
+                let Some(slot) = console.active_slot else {
+                    return Task::none();
+                };
+                let files: Vec<RichFile> = console
+                    .selected_files
+                    .iter()
+                    .filter_map(|&i| console.active_catalog()?.files.get(i).cloned())
+                    .collect();
+                if files.is_empty() {
+                    return Task::none();
+                }
+                return self.work("Downloading VMS file(s)…", move || {
+                    for file in &files {
+                        let dest = if multiple {
+                            path.join(crate::files::default_output(&file.raw_name))
+                        } else {
+                            path.clone()
+                        };
+                        desktop::pull(&endpoint, slot, Some(file.raw_name), &dest)?;
                     }
-                    let message = results.join(" · ");
-                    if errors == 0 {
-                        Ok(Outcome::Downloaded(message))
-                    } else {
-                        Err(message)
-                    }
+                    Ok(Outcome::Downloaded(format!(
+                        "Downloaded {} file(s) from {slot}.",
+                        files.len()
+                    )))
                 });
             }
-            Message::RefreshGames => return self.refresh_games(),
-            Message::RemoteSearch(search) => self.remote_search = search,
-            Message::RemoteFilter(filter) => self.remote_filter = filter,
-            Message::RemoteSlot(slot) => self.remote_slot = slot,
-            Message::RequestLaunch => {
-                if let Some(slot) = self
-                    .remote_slot
-                    .parse::<u16>()
-                    .ok()
-                    .filter(|slot| (1..=9999).contains(slot))
-                {
-                    self.confirm = Some(Confirmation::Launch(slot));
-                } else {
-                    self.status("Choose a game or enter a GDEMU slot (1–9999).", true);
+
+            // ---------- Games tab ----------
+            Message::RefreshGames => {
+                let Some(console) = self.active_console() else {
+                    return Task::none();
+                };
+                let id = console.id;
+                let endpoint = console.endpoint.clone();
+                return self.work("Loading Dreamcast game catalog…", move || {
+                    desktop::games(&endpoint).map(|games| Outcome::Games { id, games })
+                });
+            }
+            Message::GameSearch(search) => {
+                if let Some(console) = self.active_console_mut() {
+                    console.game_search = search;
                 }
             }
-            Message::BrowseCard if self.dirty => self.confirm = Some(Confirmation::OpenCard),
-            Message::BrowseCard => return self.browse_card(),
+            Message::GameFilter(filter) => {
+                if let Some(console) = self.active_console_mut() {
+                    console.game_filter = filter;
+                }
+            }
+            Message::GameSlotInput(slot) => {
+                if let Some(console) = self.active_console_mut() {
+                    if slot.bytes().all(|b| b.is_ascii_digit()) && slot.len() <= 4 {
+                        console.game_slot_input = slot;
+                    }
+                }
+            }
+            Message::RequestLaunchGame => {
+                let Some(console) = self.active_console() else {
+                    return Task::none();
+                };
+                match console.game_slot_input.parse::<u16>() {
+                    Ok(slot @ 1..=9999) => {
+                        self.confirm = Some(Confirmation::LaunchGame {
+                            id: console.id,
+                            slot,
+                        });
+                    }
+                    _ => self.status("Enter a GDEMU slot from 1 through 9999.", true),
+                }
+            }
+
+            // ---------- System tab ----------
+            Message::SetClockNtp(enabled) => {
+                let Some(console) = self.active_console() else {
+                    return Task::none();
+                };
+                let id = console.id;
+                let mut endpoint = console.endpoint.clone();
+                return self.work("Updating clock sync mode…", move || {
+                    let state = system::set_ntp(&mut endpoint, enabled)?;
+                    Ok(Outcome::SystemUpdated {
+                        id,
+                        state,
+                        message: if enabled {
+                            "Clock sync set to NTP.".into()
+                        } else {
+                            "Clock sync set to Manual.".into()
+                        },
+                    })
+                });
+            }
+            Message::ClockInput(value) => {
+                if let Some(console) = self.active_console_mut() {
+                    console.clock_input = value;
+                }
+            }
+            Message::ApplyManualClock => {
+                let Some(console) = self.active_console() else {
+                    return Task::none();
+                };
+                let dt = match LocalDateTime::parse(&console.clock_input) {
+                    Ok(dt) => dt,
+                    Err(error) => {
+                        self.status(error, true);
+                        return Task::none();
+                    }
+                };
+                let id = console.id;
+                let mut endpoint = console.endpoint.clone();
+                return self.work("Setting Dreamcast clock…", move || {
+                    let state = system::set_manual_clock(&mut endpoint, dt)?;
+                    Ok(Outcome::SystemUpdated {
+                        id,
+                        state,
+                        message: format!("Set Dreamcast clock to {dt} (manual mode)."),
+                    })
+                });
+            }
+            Message::SyncClockToComputer => {
+                let Some(console) = self.active_console() else {
+                    return Task::none();
+                };
+                let dt = match LocalDateTime::host_local_now() {
+                    Ok(dt) => dt,
+                    Err(error) => {
+                        self.status(error, true);
+                        return Task::none();
+                    }
+                };
+                let id = console.id;
+                let mut endpoint = console.endpoint.clone();
+                return self.work("Syncing Dreamcast clock to this computer…", move || {
+                    let state = system::set_manual_clock(&mut endpoint, dt)?;
+                    Ok(Outcome::SystemUpdated {
+                        id,
+                        state,
+                        message: format!("Set Dreamcast clock to {dt} (manual mode)."),
+                    })
+                });
+            }
+            Message::TimeZoneSearch(search) => {
+                if let Some(console) = self.active_console_mut() {
+                    console.timezone_search = search;
+                }
+            }
+            Message::ChooseTimeZone(zone) => {
+                if let Some(console) = self.active_console_mut() {
+                    console.timezone_choice = Some(zone);
+                }
+            }
+            Message::ApplyTimeZone => {
+                let Some(console) = self.active_console() else {
+                    return Task::none();
+                };
+                let Some(zone) = console.timezone_choice.clone() else {
+                    return Task::none();
+                };
+                let id = console.id;
+                let has_syst = console.system.is_some();
+                let mut endpoint = console.endpoint.clone();
+                return self.work("Setting Dreamcast time zone…", move || {
+                    let applied_name = timezone::receiver_zone(&mut endpoint, Some(&zone))?;
+                    if has_syst {
+                        if let Ok(state) = system::query(&mut endpoint) {
+                            return Ok(Outcome::SystemUpdated {
+                                id,
+                                state,
+                                message: format!("Set time zone to {applied_name}."),
+                            });
+                        }
+                    }
+                    let checkpoint = timezone::receiver_checkpoint(&mut endpoint, None).ok();
+                    Ok(Outcome::LegacyTimeZone {
+                        id,
+                        name: applied_name,
+                        applied: true,
+                        checkpoint,
+                    })
+                });
+            }
+            Message::TimeZoneOffset(value) => {
+                if let Some(console) = self.active_console_mut() {
+                    console.timezone_offset = value;
+                }
+            }
+            Message::ApplyTimeZoneOffset => {
+                let Some(console) = self.active_console() else {
+                    return Task::none();
+                };
+                let offset = match timezone::parse_offset(&console.timezone_offset) {
+                    Ok(offset) => offset,
+                    Err(error) => {
+                        self.status(error, true);
+                        return Task::none();
+                    }
+                };
+                let id = console.id;
+                let has_syst = console.system.is_some();
+                let mut endpoint = console.endpoint.clone();
+                return self.work("Setting fixed UTC offset…", move || {
+                    let applied_name = timezone::receiver_zone(&mut endpoint, Some(&offset))?;
+                    if has_syst {
+                        if let Ok(state) = system::query(&mut endpoint) {
+                            return Ok(Outcome::SystemUpdated {
+                                id,
+                                state,
+                                message: format!("Set time zone to {applied_name}."),
+                            });
+                        }
+                    }
+                    let checkpoint = timezone::receiver_checkpoint(&mut endpoint, None).ok();
+                    Ok(Outcome::LegacyTimeZone {
+                        id,
+                        name: applied_name,
+                        applied: true,
+                        checkpoint,
+                    })
+                });
+            }
+            Message::SetCheckpoint(enabled) => {
+                let Some(console) = self.active_console() else {
+                    return Task::none();
+                };
+                let id = console.id;
+                let has_syst = console.system.is_some();
+                let mut endpoint = console.endpoint.clone();
+                return self.work("Updating BIOS clock checkpoint setting…", move || {
+                    let actual = timezone::receiver_checkpoint(&mut endpoint, Some(enabled))?;
+                    let message = if actual {
+                        "BIOS clock checkpoint updates enabled."
+                    } else {
+                        "BIOS clock checkpoint updates disabled."
+                    };
+                    if has_syst {
+                        if let Ok(state) = system::query(&mut endpoint) {
+                            return Ok(Outcome::SystemUpdated {
+                                id,
+                                state,
+                                message: message.into(),
+                            });
+                        }
+                    }
+                    Ok(Outcome::LegacyCheckpoint {
+                        id,
+                        enabled: actual,
+                    })
+                });
+            }
+            Message::SetBiosLanguage(language) => {
+                let Some(console) = self.active_console() else {
+                    return Task::none();
+                };
+                let id = console.id;
+                let mut endpoint = console.endpoint.clone();
+                return self.work("Saving BIOS language…", move || {
+                    let state = system::set_language(&mut endpoint, language)?;
+                    Ok(Outcome::SystemUpdated {
+                        id,
+                        state,
+                        message: format!("BIOS language set to {language}."),
+                    })
+                });
+            }
+            Message::SetBiosAudio(stereo) => {
+                let Some(console) = self.active_console() else {
+                    return Task::none();
+                };
+                let id = console.id;
+                let mut endpoint = console.endpoint.clone();
+                return self.work("Saving BIOS audio output…", move || {
+                    let state = system::set_audio(&mut endpoint, stereo)?;
+                    Ok(Outcome::SystemUpdated {
+                        id,
+                        state,
+                        message: if stereo {
+                            "BIOS audio output set to Stereo.".into()
+                        } else {
+                            "BIOS audio output set to Mono.".into()
+                        },
+                    })
+                });
+            }
+            Message::SetBiosAutostart(autostart) => {
+                let Some(console) = self.active_console() else {
+                    return Task::none();
+                };
+                let id = console.id;
+                let mut endpoint = console.endpoint.clone();
+                return self.work("Saving BIOS auto start…", move || {
+                    let state = system::set_autostart(&mut endpoint, autostart)?;
+                    Ok(Outcome::SystemUpdated {
+                        id,
+                        state,
+                        message: if autostart {
+                            "BIOS auto start enabled.".into()
+                        } else {
+                            "BIOS auto start disabled.".into()
+                        },
+                    })
+                });
+            }
+            Message::RequestExitBios => {
+                if let Some(console) = self.active_console() {
+                    self.confirm = Some(Confirmation::ExitBios(console.id));
+                }
+            }
+
+            // ---------- SD Card tab ----------
+            Message::BrowseCard => {
+                if self.dirty {
+                    self.confirm = Some(Confirmation::OpenCard);
+                    return Task::none();
+                }
+                return self.browse_card();
+            }
             Message::CardChosen(path) => {
                 self.busy = None;
                 if let Some(path) = path {
-                    return self.work("Scanning GDEMU SD card…", move || {
+                    return self.work("Reading GDEMU SD card…", move || {
                         Card::scan(&path).map(Outcome::OpenedCard)
                     });
                 }
             }
             Message::ImportGames => {
-                self.busy = Some("Selecting disc images…");
+                self.busy = Some("Choosing Dreamcast disc images…");
                 return Task::perform(
                     async {
                         rfd::AsyncFileDialog::new()
-                            .set_title("Add Dreamcast disc images")
-                            .add_filter("Dreamcast discs", &["gdi", "cdi"])
+                            .set_title("Choose Dreamcast disc images or folders")
+                            .add_filter("Dreamcast disc images", &["gdi", "cdi", "cue"])
                             .pick_files()
                             .await
+                            .map(|files| files.into_iter().map(|f| f.path().to_owned()).collect())
                             .unwrap_or_default()
-                            .into_iter()
-                            .map(|file| file.path().to_owned())
-                            .collect()
                     },
                     Message::ImagesChosen,
                 );
@@ -857,7 +2183,7 @@ impl App {
                 if let Some(mut card) = self.card.clone().filter(|_| !paths.is_empty()) {
                     return self.work("Reading game images…", move || {
                         card.import(&paths)?;
-                        Ok(Outcome::Imported(card))
+                        Ok(Outcome::ImportedCard(card))
                     });
                 }
             }
@@ -919,9 +2245,9 @@ impl App {
                     }
                 }
             }
-            Message::RequestRemove => {
+            Message::RequestRemoveCardGame => {
                 if let Some(index) = self.card_game {
-                    self.confirm = Some(Confirmation::Remove(index));
+                    self.confirm = Some(Confirmation::RemoveCardGame(index));
                 }
             }
             Message::BrowseTemplate => {
@@ -944,9 +2270,11 @@ impl App {
                     self.template = Some(path);
                 }
             }
-            Message::RequestSave => self.confirm = Some(Confirmation::Save),
+            Message::RequestSaveCard => self.confirm = Some(Confirmation::SaveCard),
+
+            // ---------- Confirmations ----------
             Message::Accept => match self.confirm.take() {
-                Some(Confirmation::Remove(index)) => {
+                Some(Confirmation::RemoveCardGame(index)) => {
                     if let Some(card) = &mut self.card {
                         card.games.remove(index);
                         let next =
@@ -955,7 +2283,7 @@ impl App {
                         self.dirty = true;
                     }
                 }
-                Some(Confirmation::Save) => {
+                Some(Confirmation::SaveCard) => {
                     if let (Some(card), Some(template)) = (self.card.clone(), self.template.clone())
                     {
                         return self.work(
@@ -966,94 +2294,426 @@ impl App {
                 }
                 Some(Confirmation::OpenCard) => return self.browse_card(),
                 Some(Confirmation::Close(id)) => return iced::window::close(id),
-                Some(Confirmation::Launch(slot)) => {
-                    if let Some(endpoint) = self.endpoint.clone() {
+                Some(Confirmation::LaunchGame { id, slot }) => {
+                    if let Some(console) = self.console_by_id_mut(id) {
+                        console.cancel_prefetch();
+                        let endpoint = console.endpoint.clone();
                         return self.work("Preparing the selected Dreamcast game…", move || {
-                            desktop::launch(&endpoint, slot).map(Outcome::Launched)
+                            desktop::launch(&endpoint, slot)
+                                .map(|message| Outcome::Launched { id, slot, message })
+                        });
+                    }
+                }
+                Some(Confirmation::FormatVmu { id, slot }) => {
+                    if let Some(console) = self.console_by_id_mut(id) {
+                        console.cancel_prefetch();
+                        let mut endpoint = console.endpoint.clone();
+                        return self.work("Formatting VMU…", move || {
+                            let message = vmu_ops::format_vmu(&mut endpoint, slot)?;
+                            let slots = vmu_ops::query_slots_info(&mut endpoint, true).ok();
+                            let catalogs = vmu_ops::list_rich_with_icons(&mut endpoint, slot)
+                                .ok()
+                                .map(|cat| vec![(slot, cat)])
+                                .unwrap_or_default();
+                            Ok(Outcome::VmuMutated {
+                                id,
+                                message,
+                                slots,
+                                catalogs,
+                                dest_refresh: None,
+                            })
+                        });
+                    }
+                }
+                Some(Confirmation::DeleteFiles {
+                    id,
+                    slot,
+                    files,
+                    all,
+                }) => {
+                    if let Some(console) = self.console_by_id_mut(id) {
+                        console.cancel_prefetch();
+                        let mut endpoint = console.endpoint.clone();
+                        let names: Vec<[u8; 12]> = files.iter().map(|f| f.raw_name).collect();
+                        return self.work("Deleting VMU file(s)…", move || {
+                            let message = vmu_ops::manage_same_console(
+                                &mut endpoint,
+                                slot,
+                                None,
+                                ManageOp::Delete,
+                                &names,
+                                all,
+                                false,
+                            )?;
+                            let slots = vmu_ops::query_slots_info(&mut endpoint, true).ok();
+                            let catalogs = vmu_ops::list_rich_with_icons(&mut endpoint, slot)
+                                .ok()
+                                .map(|cat| vec![(slot, cat)])
+                                .unwrap_or_default();
+                            Ok(Outcome::VmuMutated {
+                                id,
+                                message,
+                                slots,
+                                catalogs,
+                                dest_refresh: None,
+                            })
+                        });
+                    }
+                }
+                Some(Confirmation::ExitBios(id)) => {
+                    if let Some(console) = self.console_by_id_mut(id) {
+                        console.cancel_prefetch();
+                        let mut endpoint = console.endpoint.clone();
+                        return self.work("Exiting to Dreamcast BIOS…", move || {
+                            system::exit_bios(&mut endpoint)
+                                .map(|message| Outcome::ExitedBios { id, message })
                         });
                     }
                 }
                 None => {}
             },
             Message::Cancel => self.confirm = None,
+
+            // ---------- Background completions ----------
             Message::Complete(result) => {
-                self.busy = None;
                 match result {
-                    Err(error) => self.status(error, true),
-                    Ok(Outcome::Found(receivers)) => {
-                        self.receivers = receivers;
-                        self.discovered = self.receivers.first().cloned();
-                        if self.receivers.len() == 1 {
-                            return self.connect(self.receivers[0].clone());
+                    Err(error) => {
+                        self.busy = None;
+                        match &mut self.dialog {
+                            Some(Dialog::Connect(dlg)) => {
+                                dlg.scanning = false;
+                                dlg.connecting = false;
+                                dlg.error = Some(error.clone());
+                            }
+                            Some(Dialog::Transfer(dlg)) => {
+                                dlg.scanning = false;
+                                dlg.busy = false;
+                                dlg.error = Some(error.clone());
+                            }
+                            None => {}
                         }
-                        self.status(
-                            if self.receivers.is_empty() {
-                                "No receivers found. Check the Dreamcast or enter its address manually."
-                            } else {
-                                "Select a Dreamcast and connect."
-                            },
-                            false,
-                        );
+                        self.status(error, true);
                     }
-                    Ok(Outcome::Slots(slots)) => {
-                        self.slots = slots;
-                        self.slot = self
-                            .slot
-                            .filter(|slot| self.slots.contains(slot))
-                            .or_else(|| self.slots.first().copied());
-                        self.batch_slots.retain(|slot| self.slots.contains(slot));
-                        for upload in &mut self.uploads {
-                            if upload.slot.is_some_and(|slot| !self.slots.contains(&slot)) {
-                                upload.slot = None;
+                    Ok(Outcome::DiscoveredForConnect(found)) => {
+                        let unconnected: Vec<Endpoint> = found
+                            .into_iter()
+                            .filter(|ep| {
+                                !self.consoles.iter().any(|c| {
+                                    same_console(&c.endpoint, c.receiver_id, ep, None)
+                                })
+                            })
+                            .collect();
+                        if let Some(Dialog::Connect(dlg)) = &mut self.dialog {
+                            dlg.scanning = false;
+                            dlg.discovered = unconnected;
+                            if !dlg
+                                .selected
+                                .as_ref()
+                                .is_some_and(|s| dlg.discovered.contains(s))
+                            {
+                                dlg.selected = dlg.discovered.first().cloned();
                             }
                         }
-                        self.status(
-                            format!("{} VMU slot(s) connected.", self.slots.len()),
-                            false,
-                        );
-                        return self.refresh_files();
                     }
-                    Ok(Outcome::Files(files)) => {
-                        self.files = files;
-                        self.status(
-                            format!("{} files on {}.", self.files.len(), self.slot.unwrap()),
-                            false,
-                        );
-                    }
-                    Ok(Outcome::Games(games)) => {
-                        self.remote_games = games;
-                        if !filters(self.remote_games.iter().flat_map(|game| &game.collections))
-                            .contains(&self.remote_filter)
-                        {
-                            self.remote_filter = GameFilter::All;
+                    Ok(Outcome::DiscoveredForTransfer(found)) => {
+                        let unconnected: Vec<Endpoint> = found
+                            .into_iter()
+                            .filter(|ep| {
+                                !self.consoles.iter().any(|c| {
+                                    same_console(&c.endpoint, c.receiver_id, ep, None)
+                                })
+                            })
+                            .collect();
+                        if let Some(Dialog::Transfer(dlg)) = &mut self.dialog {
+                            dlg.scanning = false;
+                            dlg.discovered = unconnected;
                         }
-                        self.status(
-                            format!("{} Dreamcast games available.", self.remote_games.len()),
-                            false,
-                        );
                     }
-                    Ok(Outcome::TimeZone {
+                    Ok(Outcome::Connected(probed)) => {
+                        self.busy = None;
+                        self.dialog = None;
+                        if let Some(existing) = self.consoles.iter_mut().find(|c| {
+                            same_console(
+                                &c.endpoint,
+                                c.receiver_id,
+                                &probed.endpoint,
+                                probed.receiver_id,
+                            )
+                        }) {
+                            existing.endpoint = probed.endpoint;
+                            existing.receiver_id = probed.receiver_id.or(existing.receiver_id);
+                            existing.health = ConsoleHealth::Active;
+                            if let Some(sys) = probed.system {
+                                existing.apply_system(sys);
+                            }
+                            existing.apply_slots(probed.slots);
+                            existing.reset_all_vmu_caches();
+                            existing.games = probed.games;
+                            let id = existing.id;
+                            let label = existing.label();
+                            self.workspace = Workspace::Console(id);
+                            self.status(format!("Reconnected to {label}."), false);
+                        } else {
+                            let id = ConsoleId(self.next_console_id);
+                            self.next_console_id += 1;
+                            let session = ConsoleSession::from_probe(id, probed);
+                            let label = session.label();
+                            self.consoles.push(session);
+                            self.workspace = Workspace::Console(id);
+                            self.status(format!("Connected to {label}."), false);
+                        }
+                    }
+                    Ok(Outcome::RefreshedConsole { id, probed }) => {
+                        self.busy = None;
+                        if let Some(console) = self.console_by_id_mut(id) {
+                            console.endpoint = probed.endpoint;
+                            console.receiver_id = probed.receiver_id.or(console.receiver_id);
+                            console.health = ConsoleHealth::Active;
+                            if let Some(sys) = probed.system {
+                                console.apply_system(sys);
+                            }
+                            if probed.legacy_timezone.is_some() {
+                                console.legacy_timezone = probed.legacy_timezone;
+                            }
+                            if probed.legacy_checkpoint.is_some() {
+                                console.legacy_checkpoint = probed.legacy_checkpoint;
+                            }
+                            console.apply_slots(probed.slots);
+                            console.reset_all_vmu_caches();
+                            console.games = probed.games;
+                            let label = console.label();
+                            self.status(format!("Refreshed {label}."), false);
+                        }
+                    }
+                    Ok(Outcome::SlotsInfo { id, slots }) => {
+                        self.busy = None;
+                        if let Some(console) = self.console_by_id_mut(id) {
+                            console.apply_slots(slots);
+                            console.reset_all_vmu_caches();
+                            let count = console.readable_slots().len();
+                            self.status(format!("{count} readable VMU(s) detected."), false);
+                        }
+                    }
+                    Ok(Outcome::CatalogLoaded {
+                        id,
+                        slot,
+                        slots,
+                        catalog,
+                        invalidate_details,
+                    }) => {
+                        self.busy = None;
+                        let count = catalog.files.len();
+                        if let Some(console) = self.console_by_id_mut(id) {
+                            if let Some(slots) = slots {
+                                console.apply_slots(slots);
+                            }
+                            console.apply_catalog(slot, catalog, invalidate_details);
+                        }
+                        self.status(format!("{count} file(s) on {slot}."), false);
+                    }
+                    Ok(Outcome::FileDetails { id, slot, details }) => {
+                        self.busy = None;
+                        let name = details.file.display_name.clone();
+                        if let Some(console) = self.console_by_id_mut(id) {
+                            console.cache_file_details(slot, details);
+                        }
+                        self.status(format!("Loaded details for {name}."), false);
+                    }
+                    Ok(Outcome::PrefetchCatalog {
+                        id,
+                        gen,
+                        slot,
+                        result,
+                    }) => {
+                        if let Some(console) = self.console_by_id_mut(id) {
+                            if console.prefetch_in_flight == Some(gen) {
+                                console.prefetch_in_flight = None;
+                            }
+                            if console.prefetch_gen == gen && console.health == ConsoleHealth::Active
+                            {
+                                match result {
+                                    Ok(catalog) => console.apply_catalog(slot, catalog, false),
+                                    Err(err)
+                                        if err.contains("could not connect")
+                                            || err.contains("timed out") =>
+                                    {
+                                        console.prefetch_queue.clear();
+                                    }
+                                    Err(_) => {}
+                                }
+                            }
+                        }
+                    }
+                    Ok(Outcome::PrefetchDetails {
+                        id,
+                        gen,
+                        slot,
+                        result,
+                    }) => {
+                        if let Some(console) = self.console_by_id_mut(id) {
+                            if console.prefetch_in_flight == Some(gen) {
+                                console.prefetch_in_flight = None;
+                            }
+                            if console.prefetch_gen == gen && console.health == ConsoleHealth::Active
+                            {
+                                match result {
+                                    Ok(details) => console.cache_file_details(slot, details),
+                                    Err(err)
+                                        if err.contains("does not support VMU file details") =>
+                                    {
+                                        console.drop_all_detail_prefetches();
+                                    }
+                                    Err(err)
+                                        if err.contains("could not connect")
+                                            || err.contains("timed out") =>
+                                    {
+                                        console.prefetch_queue.clear();
+                                    }
+                                    Err(_) => {}
+                                }
+                            }
+                        }
+                    }
+                    Ok(Outcome::BiosIcon { id, shape, bits }) => {
+                        if let Some(console) = self.console_by_id_mut(id) {
+                            console.bios_icon_cache.insert(shape, bits);
+                        }
+                    }
+                    Ok(Outcome::AppearanceUpdated {
+                        id,
+                        slot,
+                        message,
+                        appearance,
+                        slots,
+                        catalog,
+                    }) => {
+                        self.busy = None;
+                        if let Some(console) = self.console_by_id_mut(id) {
+                            if let Some(slots) = slots {
+                                console.apply_slots(slots);
+                            }
+                            if let Some(app) = appearance {
+                                console.sync_customize_from_appearance(app);
+                            }
+                            if let Some(catalog) = catalog {
+                                console.apply_catalog(slot, catalog, true);
+                            }
+                        }
+                        self.status(message, false);
+                    }
+                    Ok(Outcome::VmuMutated {
+                        id,
+                        message,
+                        slots,
+                        catalogs,
+                        dest_refresh,
+                    }) => {
+                        self.busy = None;
+                        if matches!(self.dialog, Some(Dialog::Transfer(_))) {
+                            self.dialog = None;
+                        }
+                        if let Some(console) = self.console_by_id_mut(id) {
+                            if let Some(slots) = slots {
+                                console.apply_slots(slots);
+                            }
+                            for (slot, cat) in catalogs {
+                                console.apply_catalog(slot, cat, true);
+                            }
+                        }
+                        if let Some((did, dslots, dcat)) = dest_refresh {
+                            if let Some(dest) = self.console_by_id_mut(did) {
+                                dest.apply_slots(dslots);
+                                if let Some((slot, cat)) = dcat {
+                                    dest.apply_catalog(slot, cat, true);
+                                }
+                            }
+                        }
+                        self.status(message, false);
+                    }
+                    Ok(Outcome::Uploaded {
+                        id,
+                        message,
+                        remaining,
+                        slots,
+                        catalogs,
+                    }) => {
+                        self.busy = None;
+                        let had_failures = !remaining.is_empty();
+                        if let Some(console) = self.console_by_id_mut(id) {
+                            console.uploads = remaining;
+                            if let Some(slots) = slots {
+                                console.apply_slots(slots);
+                            }
+                            for (slot, cat) in catalogs {
+                                console.apply_catalog(slot, cat, true);
+                            }
+                        }
+                        self.status(message, had_failures);
+                    }
+                    Ok(Outcome::Downloaded(message)) => {
+                        self.busy = None;
+                        self.status(message, false);
+                    }
+                    Ok(Outcome::Games { id, games }) => {
+                        self.busy = None;
+                        let count = games.len();
+                        if let Some(console) = self.console_by_id_mut(id) {
+                            console.games = games;
+                            if !filters(console.games.iter().flat_map(|g| &g.collections))
+                                .contains(&console.game_filter)
+                            {
+                                console.game_filter = GameFilter::All;
+                            }
+                        }
+                        self.status(format!("{count} Dreamcast game(s) available."), false);
+                    }
+                    Ok(Outcome::Launched { id, slot, message }) => {
+                        self.busy = None;
+                        if let Some(console) = self.console_by_id_mut(id) {
+                            console.health = ConsoleHealth::LaunchedGame(slot);
+                            console.cancel_prefetch();
+                        }
+                        self.status(message, false);
+                    }
+                    Ok(Outcome::SystemUpdated { id, state, message }) => {
+                        self.busy = None;
+                        if let Some(console) = self.console_by_id_mut(id) {
+                            console.apply_system(state);
+                        }
+                        self.status(message, false);
+                    }
+                    Ok(Outcome::LegacyTimeZone {
+                        id,
                         name,
                         applied,
                         checkpoint,
                     }) => {
-                        self.receiver_checkpoint = checkpoint;
-                        self.timezone_choice = timezone::names()
-                            .find(|zone| *zone == name)
-                            .map(str::to_owned);
-                        self.timezone_offset = timezone::parse_offset(&name).unwrap_or_default();
+                        self.busy = None;
+                        if let Some(console) = self.console_by_id_mut(id) {
+                            console.legacy_timezone = Some(name.clone());
+                            if checkpoint.is_some() {
+                                console.legacy_checkpoint = checkpoint;
+                            }
+                            console.timezone_choice = timezone::names()
+                                .find(|zone| *zone == name)
+                                .map(str::to_owned);
+                            console.timezone_offset =
+                                timezone::parse_offset(&name).unwrap_or_default();
+                        }
                         self.status(
                             if applied {
-                                format!("Set the Dreamcast time zone to {name}.")
+                                format!("Set time zone to {name}.")
                             } else {
                                 format!("Dreamcast time zone: {name}.")
                             },
                             false,
                         );
-                        self.receiver_timezone = Some(name);
                     }
-                    Ok(Outcome::Checkpoint(enabled)) => {
-                        self.receiver_checkpoint = Some(enabled);
+                    Ok(Outcome::LegacyCheckpoint { id, enabled }) => {
+                        self.busy = None;
+                        if let Some(console) = self.console_by_id_mut(id) {
+                            console.legacy_checkpoint = Some(enabled);
+                        }
                         self.status(
                             if enabled {
                                 "BIOS clock checkpoint updates enabled."
@@ -1063,19 +2723,16 @@ impl App {
                             false,
                         );
                     }
-                    Ok(Outcome::Uploaded {
-                        message,
-                        remaining,
-                        files,
-                    }) => {
-                        self.uploads = remaining;
-                        self.files = files.unwrap_or_default();
-                        self.selected_files.clear();
-                        self.status(message, !self.uploads.is_empty());
+                    Ok(Outcome::ExitedBios { id, message }) => {
+                        self.busy = None;
+                        if let Some(console) = self.console_by_id_mut(id) {
+                            console.health = ConsoleHealth::ExitedToBios;
+                            console.cancel_prefetch();
+                        }
+                        self.status(message, false);
                     }
-                    Ok(Outcome::Downloaded(message)) => self.status(message, false),
-                    Ok(Outcome::Launched(message)) => self.status(message, false),
                     Ok(Outcome::OpenedCard(card)) | Ok(Outcome::SavedCard(card)) => {
+                        self.busy = None;
                         let count = card.games.len();
                         let message = if let Some(backup) = &card.last_backup {
                             let conversions = if card.last_converted == 0 {
@@ -1096,7 +2753,8 @@ impl App {
                         self.dirty = false;
                         self.status(message, false);
                     }
-                    Ok(Outcome::Imported(card)) => {
+                    Ok(Outcome::ImportedCard(card)) => {
+                        self.busy = None;
                         let count = card.games.len();
                         self.card = Some(card);
                         self.select_card_game((count > 0).then_some(count - 1));
@@ -1107,36 +2765,22 @@ impl App {
                         );
                     }
                 }
+                return self.pump_prefetch();
             }
         }
-        Task::none()
+        self.pump_prefetch()
     }
 
-    fn browse_card(&mut self) -> Task<Message> {
-        self.busy = Some("Choosing GDEMU SD card…");
-        Task::perform(
-            async {
-                rfd::AsyncFileDialog::new()
-                    .set_title("Choose the root folder of the GDEMU SD card")
-                    .pick_folder()
-                    .await
-                    .map(|folder| folder.path().to_owned())
-            },
-            Message::CardChosen,
-        )
-    }
-
-    fn ready(&self) -> bool {
-        self.busy.is_none() && self.confirm.is_none()
-    }
+    // ==================== VIEWS ====================
 
     fn view(&self) -> Element<'_, Message> {
         let sidebar = self.sidebar();
-        let content = match self.page {
-            Page::Vmu => self.vmu_page(),
-            Page::Games => self.games_page(),
-            Page::TimeZone => self.timezone_page(),
-            Page::Card => self.card_page(),
+        let content = match self.workspace {
+            Workspace::Card => self.card_page(),
+            Workspace::Console(id) => match self.console_by_id(id) {
+                Some(console) => self.console_page(console),
+                None => self.card_page(),
+            },
         };
         let failed = self.failed;
         let status_style = move |theme: &Theme| {
@@ -1169,31 +2813,86 @@ impl App {
         ]
         .spacing(10)
         .height(Length::Fill);
-        row![
+
+        let main_view: Element<'_, Message> = row![
             sidebar,
             container(body)
-                .padding(22)
+                .padding(20)
                 .width(Length::Fill)
-                .height(Length::Fill)
+                .height(Length::Fill),
         ]
         .height(Length::Fill)
-        .into()
+        .into();
+
+        if let Some(dialog) = &self.dialog {
+            let modal = match dialog {
+                Dialog::Connect(dlg) => self.connect_dialog_view(dlg),
+                Dialog::Transfer(dlg) => self.transfer_dialog_view(dlg),
+            };
+            let backdrop = container(modal)
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .center_x(Length::Fill)
+                .center_y(Length::Fill)
+                .padding(24)
+                .style(|_| container::Style::default().background(Color::from_rgba(0.0, 0.0, 0.0, 0.55)));
+            stack![main_view, backdrop].into()
+        } else {
+            main_view
+        }
     }
 
     fn sidebar(&self) -> Element<'_, Message> {
-        let nav = |label: &'static str, page| {
-            control(label, Message::Navigate(page), self.busy.is_none())
-                .style(if self.page == page {
-                    button::primary
-                } else {
-                    button::secondary
-                })
-                .width(Length::Fill)
-        };
-        let connection = self
-            .endpoint
-            .as_ref()
-            .map_or("Not connected".into(), |endpoint| endpoint.to_string());
+        let ready = self.ready();
+        let card_selected = self.workspace == Workspace::Card;
+        let card_btn = control("Manage GDEMU", Message::SelectWorkspace(Workspace::Card), ready)
+            .style(if card_selected {
+                button::primary
+            } else {
+                button::secondary
+            })
+            .width(Length::Fill);
+
+        let mut console_list = Column::new().spacing(6);
+        console_list = console_list.push(
+            control("+ Connect Console", Message::OpenConnectDialog, ready)
+                .style(button::secondary)
+                .width(Length::Fill),
+        );
+        if self.consoles.is_empty() {
+            console_list = console_list.push(
+                text("No consoles connected")
+                    .size(12)
+                    .style(muted_text),
+            );
+        } else {
+            for console in &self.consoles {
+                let selected = self.workspace == Workspace::Console(console.id);
+                let dot = match console.health {
+                    ConsoleHealth::Active => "●",
+                    ConsoleHealth::LaunchedGame(_) | ConsoleHealth::ExitedToBios => "○",
+                };
+                let label = match console.health {
+                    ConsoleHealth::Active => format!("{dot} {}", console.label()),
+                    ConsoleHealth::LaunchedGame(_) => format!("{dot} {} (In game)", console.label()),
+                    ConsoleHealth::ExitedToBios => format!("{dot} {} (BIOS)", console.label()),
+                };
+                console_list = console_list.push(
+                    button(text(label).size(13))
+                        .padding([8, 10])
+                        .width(Length::Fill)
+                        .style(if selected {
+                            button::primary
+                        } else {
+                            button::secondary
+                        })
+                        .on_press_maybe(
+                            ready.then_some(Message::SelectWorkspace(Workspace::Console(console.id))),
+                        ),
+                );
+            }
+        }
+
         container(
             column![
                 text("DreamPilot")
@@ -1206,388 +2905,389 @@ impl App {
                         color: Some(Appearance::for_theme(theme).brand)
                     }),
                 text("DREAMCAST").size(11).style(muted_text),
-                iced::widget::space::vertical().height(14),
-                text("CONNECTED CONSOLE").size(11).style(muted_text),
-                nav("VMU files", Page::Vmu),
-                nav("Dreamcast games", Page::Games),
-                nav("Clock", Page::TimeZone),
                 iced::widget::space::vertical().height(12),
                 text("SD CARD").size(11).style(muted_text),
-                nav("Manage GDEMU", Page::Card),
-                iced::widget::space::vertical().height(Length::Fill),
-                text("Receiver").size(12).style(muted_text),
-                text(connection).size(13),
+                card_btn,
+                iced::widget::space::vertical().height(14),
+                text("CONNECTED CONSOLE(S)").size(11).style(muted_text),
+                scrollable(console_list).height(Length::Fill),
             ]
-            .spacing(9),
+            .spacing(8),
         )
-        .padding([23, 17])
-        .width(192)
+        .padding([22, 16])
+        .width(214)
         .height(Length::Fill)
         .style(|theme| container::Style::default().background(Appearance::for_theme(theme).sidebar))
         .into()
     }
 
-    fn connection_panel(&self) -> Element<'_, Message> {
-        let ready = self.ready();
-        let mode = pick_list(
-            [
-                Connection::Automatic,
-                Connection::Network,
-                Connection::Serial,
-            ],
-            Some(self.mode),
-            Message::ConnectionMode,
-        )
-        .width(125);
-        let fields: Element<'_, Message> = match self.mode {
-            Connection::Automatic => row![
-                control("Discover", Message::Discover, ready),
-                pick_list(
-                    &self.receivers[..],
-                    self.discovered.as_ref(),
-                    Message::Receiver,
-                )
-                .placeholder("Select a receiver")
-                .width(Length::Fill),
-                text_input("Port", &self.port)
-                    .on_input(Message::Port)
-                    .width(74),
-            ]
-            .spacing(8)
-            .into(),
-            Connection::Network => row![
-                text_input("Dreamcast IP or hostname", &self.host)
-                    .on_input(Message::Host)
-                    .width(Length::Fill),
-                text_input("Port", &self.port)
-                    .on_input(Message::Port)
-                    .width(74),
-            ]
-            .spacing(8)
-            .into(),
-            Connection::Serial => text_input("/dev/cu.usbserial-… or COM3", &self.serial_device)
-                .on_input(Message::Serial)
-                .width(Length::Fill)
-                .into(),
+    fn connect_dialog_view<'a>(&'a self, dlg: &'a ConnectDialog) -> Element<'a, Message> {
+        let idle = !dlg.connecting;
+        let discovered_placeholder = if dlg.scanning {
+            "Scanning network and USB serial…"
+        } else if dlg.discovered.is_empty() {
+            "No new consoles discovered"
+        } else {
+            "Select a discovered Dreamcast"
         };
-        panel(
+        let manual_fields: Element<'a, Message> = match dlg.manual_transport {
+            ManualTransport::Network => row![
+                text_input("Dreamcast IP or hostname (e.g. DreamPi IP)", &dlg.host)
+                    .on_input(Message::ConnectHostInput)
+                    .width(Length::Fill),
+                text_input("Port", &dlg.port)
+                    .on_input(Message::ConnectPortInput)
+                    .width(76),
+            ]
+            .spacing(8)
+            .into(),
+            ManualTransport::Serial => {
+                text_input("/dev/cu.usbserial-… or COM3", &dlg.serial_device)
+                    .on_input(Message::ConnectSerialInput)
+                    .width(Length::Fill)
+                    .into()
+            }
+        };
+
+        let mut content = column![
             row![
-                mode,
-                fields,
+                text("Connect Console")
+                    .size(20)
+                    .font(Font {
+                        weight: iced::font::Weight::Semibold,
+                        ..Font::DEFAULT
+                    })
+                    .width(Length::Fill),
+                control("Close", Message::CloseDialog, idle).style(button::secondary),
+            ]
+            .align_y(alignment::Vertical::Center),
+            text("Choose a discovered Dreamcast (network or USB serial), or enter an address manually.")
+                .size(13)
+                .style(muted_text),
+            text("Discovered consoles").size(14),
+            row![
+                pick_list(
+                    &dlg.discovered[..],
+                    dlg.selected.as_ref(),
+                    Message::ConnectPickDiscovered,
+                )
+                .placeholder(discovered_placeholder)
+                .width(Length::Fill),
+                control(
+                    if dlg.scanning { "Scanning…" } else { "Rescan" },
+                    Message::ConnectScan,
+                    idle && !dlg.scanning,
+                )
+                .style(button::secondary),
                 control(
                     "Connect",
-                    Message::Connect,
-                    ready && self.selected_endpoint().is_ok()
+                    Message::ConnectSubmitDiscovered,
+                    idle && dlg.selected.is_some(),
                 ),
             ]
             .spacing(8)
             .align_y(alignment::Vertical::Center),
-        )
-        .into()
-    }
-
-    fn timezone_page(&self) -> Element<'_, Message> {
-        let ready = self.ready();
-        let connected = self.endpoint.is_some();
-        let mut zones = Column::new().spacing(3);
-        let valid_offset = timezone::parse_offset(&self.timezone_offset).is_ok();
-        let mut visible = 0;
-        for name in
-            timezone::names().filter(|zone| timezone::matches_search(zone, &self.timezone_search))
-        {
-            visible += 1;
-            let selected = self.timezone_choice.as_deref() == Some(name);
-            zones = zones.push(
-                control(
-                    name,
-                    Message::ChooseTimeZone(name.to_owned()),
-                    ready && connected,
+            iced::widget::space::vertical().height(6),
+            text("Manual connection").size(14),
+            row![
+                pick_list(
+                    [ManualTransport::Network, ManualTransport::Serial],
+                    Some(dlg.manual_transport),
+                    Message::ConnectManualTransport,
                 )
-                .style(if selected {
-                    button::primary
-                } else {
-                    button::text
-                })
-                .width(Length::Fill)
-                .padding([7, 10]),
-            );
-        }
-        if visible == 0 {
-            zones = zones.push(
-                text("No time zones match your search.")
-                    .size(14)
-                    .style(muted_text),
-            );
-        }
-        column![
-            heading(
-                "Clock settings",
-                "Select a time zone and manage BIOS clock checkpoint updates."
-            ),
-            self.connection_panel(),
-            panel(
-                column![
-                    row![
-                        text("Current time zone").size(14).style(muted_text),
-                        text(self.receiver_timezone.as_deref().unwrap_or("Unknown")).size(16),
-                        iced::widget::space::horizontal().width(Length::Fill),
-                        control("Refresh", Message::RefreshTimeZone, ready && connected)
-                            .style(button::secondary),
-                    ]
-                    .spacing(12)
-                    .align_y(alignment::Vertical::Center),
-                    text_input("Search time zones", &self.timezone_search)
-                        .on_input(Message::TimeZoneSearch),
-                    scrollable(zones).height(Length::Fill),
-                    row![
-                        text(
-                            self.timezone_choice
-                                .as_deref()
-                                .unwrap_or("Select a time zone")
-                        )
-                        .size(14)
-                        .width(Length::Fill),
-                        control(
-                            "Apply",
-                            Message::ApplyTimeZone,
-                            ready && connected && self.timezone_choice.is_some()
-                        )
-                    ]
-                    .spacing(12)
-                    .align_y(alignment::Vertical::Center),
-                    row![
-                        text("Fixed UTC offset").size(14),
-                        text_input("+05:30", &self.timezone_offset)
-                            .on_input(Message::TimeZoneOffset)
-                            .width(140),
-                        text("−12:00 to +14:00").size(13).style(muted_text),
-                        iced::widget::space::horizontal().width(Length::Fill),
-                        control(
-                            "Apply offset",
-                            Message::ApplyTimeZoneOffset,
-                            ready && connected && valid_offset
-                        ),
-                    ]
-                    .spacing(12)
-                    .align_y(alignment::Vertical::Center),
-                    row![
-                        text("Refresh BIOS clock checkpoint after sync").size(14),
-                        iced::widget::space::horizontal().width(Length::Fill),
-                        text(if self.receiver_checkpoint == Some(true) {
-                            "On"
-                        } else if self.receiver_checkpoint == Some(false) {
-                            "Off"
-                        } else {
-                            "Unknown"
-                        })
-                        .style(muted_text)
-                        .size(14),
-                        control("Enable", Message::SetCheckpoint(true), ready && connected)
-                            .style(button::secondary),
-                        control("Disable", Message::SetCheckpoint(false), ready && connected)
-                            .style(button::secondary),
-                    ]
-                    .spacing(12)
-                    .align_y(alignment::Vertical::Center),
-                ]
-                .spacing(12)
-                .height(Length::Fill),
-            )
-            .height(Length::Fill),
-        ]
-        .height(Length::Fill)
-        .spacing(12)
-        .into()
-    }
-
-    fn vmu_page(&self) -> Element<'_, Message> {
-        let ready = self.ready();
-        let connected = self.endpoint.is_some();
-        let connected_slot = self.slot.is_some();
-        let slots = row![
-            text("VMU").size(14),
-            pick_list(&self.slots[..], self.slot, Message::Slot)
-                .placeholder("No VMU")
-                .width(100),
-            control("Refresh slots", Message::RefreshSlots, ready && connected)
-                .style(button::secondary),
-            control(
-                "Refresh files",
-                Message::RefreshFiles,
-                ready && connected_slot
-            )
-            .style(button::secondary),
-            iced::widget::space::horizontal().width(Length::Fill),
-            control(
-                "Download selected",
-                Message::DownloadFiles,
-                ready && connected_slot && !self.selected_files.is_empty(),
-            ),
-        ]
-        .spacing(8)
-        .align_y(alignment::Vertical::Center);
-        let mut file_rows = column![row![
-            text("NAME").size(11).width(Length::Fill),
-            text("TYPE").size(11).width(105),
-            text("BLOCKS").size(11).width(62),
-        ]
-        .spacing(12),]
-        .spacing(8);
-        if self.files.is_empty() {
-            file_rows = file_rows.push(
-                text(if connected_slot {
-                    "No files to display. Refresh the VMU directory."
-                } else {
-                    "Connect to a Dreamcast and choose a VMU."
-                })
-                .size(14)
-                .style(muted_text),
-            );
-        }
-        for (index, file) in self.files.iter().enumerate() {
-            file_rows = file_rows.push(
-                row![
-                    checkbox(self.selected_files.contains(&index))
-                        .label(file.title.clone())
-                        .on_toggle(move |selected| Message::MarkFile(index, selected))
-                        .width(Length::Fill),
-                    text(file.kind.clone()).size(13).width(105),
-                    text(file.blocks.to_string()).size(13).width(62),
-                ]
-                .spacing(12)
-                .align_y(alignment::Vertical::Center),
-            );
-        }
-        let directory = panel(
-            column![slots, scrollable(file_rows).height(Length::Fill),]
-                .height(Length::Fill)
-                .spacing(12),
-        )
-        .height(Length::FillPortion(5));
-        let uploads = self.upload_panel();
-        let mut batch_slots = row![text("Back up installed games").size(13)]
-            .spacing(7)
-            .align_y(alignment::Vertical::Center);
-        for &slot in &self.slots {
-            batch_slots = batch_slots.push(
-                checkbox(self.batch_slots.contains(&slot))
-                    .label(slot.to_string())
-                    .on_toggle(move |selected| Message::MarkBatchSlot(slot, selected))
-                    .size(15)
-                    .text_size(12),
-            );
-        }
-        batch_slots = batch_slots
-            .push(iced::widget::space::horizontal().width(Length::Fill))
-            .push(
+                .width(195),
+                manual_fields,
                 control(
-                    "Download…",
-                    Message::DownloadInstalled,
-                    ready && connected && !self.batch_slots.is_empty(),
-                )
-                .style(button::secondary),
-            );
-        column![
-            heading(
-                "VMU files",
-                "Browse VMU directories, upload games and data, or save backups."
-            ),
-            self.connection_panel(),
-            directory,
-            uploads,
-            panel(batch_slots),
+                    "Connect",
+                    Message::ConnectSubmitManual,
+                    idle && dlg.manual_endpoint().is_ok(),
+                ),
+            ]
+            .spacing(8)
+            .align_y(alignment::Vertical::Center),
         ]
-        .height(Length::Fill)
-        .spacing(12)
-        .into()
+        .spacing(10);
+
+        if dlg.connecting {
+            content = content.push(text("Connecting to Dreamcast…").size(13).style(muted_text));
+        }
+        if let Some(error) = &dlg.error {
+            content = content.push(text(error).size(13).style(error_text));
+        }
+
+        panel(content).width(620).into()
     }
 
-    fn upload_panel(&self) -> Element<'_, Message> {
-        let ready = self.ready();
-        let mut entries = Column::new().spacing(5);
-        for (index, upload) in self.uploads.iter().enumerate() {
-            let name = upload
-                .path
-                .file_name()
-                .unwrap_or_default()
-                .to_string_lossy()
-                .into_owned();
-            entries = entries.push(
-                row![
-                    text(name).size(14).width(Length::Fill),
-                    pick_list(&self.slots[..], upload.slot, move |slot| {
-                        Message::UploadSlot(index, slot)
-                    })
-                    .placeholder("Slot")
-                    .width(86),
-                    control("Remove", Message::RemoveUpload(index), ready).style(button::secondary),
-                ]
-                .spacing(7)
-                .align_y(alignment::Vertical::Center),
-            );
-        }
-        let mut options = row![
-            checkbox(self.upload_data)
-                .label("Data file")
-                .on_toggle(Message::UploadData),
-            checkbox(self.upload_replace)
-                .label("Replace existing")
-                .on_toggle(Message::UploadReplace),
-        ]
-        .spacing(15)
-        .align_y(alignment::Vertical::Center);
-        if self.uploads.len() == 1 {
-            options = options.push(
-                text_input("Optional VMU filename", &self.upload_name)
-                    .on_input(Message::UploadName)
-                    .width(Length::Fill),
-            );
-        }
-        let queue: Element<'_, Message> = if self.uploads.is_empty() {
-            text("Choose files to queue uploads and assign VMU slots.")
-                .size(13)
-                .style(muted_text)
-                .into()
+    fn transfer_dialog_view<'a>(&'a self, dlg: &'a TransferDialog) -> Element<'a, Message> {
+        let idle = !dlg.busy;
+        let verb = if dlg.move_files { "Move" } else { "Copy" };
+        let total_blocks: u32 = dlg.files.iter().map(|f| f.blocks as u32).sum();
+        let summary = if dlg.all_files {
+            format!(
+                "{verb} all {} file(s) ({total_blocks} blocks) from {}",
+                dlg.files.len(),
+                dlg.source_slot
+            )
+        } else if dlg.files.len() == 1 {
+            format!(
+                "{verb} {} ({total_blocks} blocks) from {}",
+                dlg.files[0].display_name, dlg.source_slot
+            )
         } else {
-            scrollable(entries).height(Length::Fill).into()
+            format!(
+                "{verb} {} selected files ({total_blocks} blocks) from {}",
+                dlg.files.len(),
+                dlg.source_slot
+            )
         };
-        panel(
-            column![
+
+        let mut target_choices: Vec<TransferTargetChoice> = self
+            .consoles
+            .iter()
+            .map(|c| TransferTargetChoice::Connected {
+                id: c.id,
+                label: c.label(),
+            })
+            .collect();
+        for ep in &dlg.discovered {
+            target_choices.push(TransferTargetChoice::Discovered(ep.clone()));
+        }
+        target_choices.push(TransferTargetChoice::Manual);
+
+        let same_console = matches!(
+            &dlg.target,
+            TransferTargetChoice::Connected { id, .. } if *id == dlg.source_id
+        );
+        let dest_console = match &dlg.target {
+            TransferTargetChoice::Connected { id, .. } => self.console_by_id(*id),
+            _ => None,
+        };
+        let slot_choices: Vec<Slot> = all_slots()
+            .into_iter()
+            .filter(|&s| !same_console || s != dlg.source_slot)
+            .collect();
+
+        let slot_hint = dest_console.map(|c| {
+            let info = c.slot_info(dlg.dest_slot);
+            match info.presence {
+                SlotPresence::NoController => "No controller".into(),
+                SlotPresence::Empty => "No VMU inserted".into(),
+                SlotPresence::Ready if !info.readable => "VMU unreadable".into(),
+                SlotPresence::Ready if info.capacity_known => {
+                    format!("{}/{} blocks free", info.free_blocks, info.total_blocks)
+                }
+                SlotPresence::Ready => "Ready".into(),
+            }
+        });
+
+        let mut content = column![
+            row![
+                text(format!("{verb} VMU files"))
+                    .size(20)
+                    .font(Font {
+                        weight: iced::font::Weight::Semibold,
+                        ..Font::DEFAULT
+                    })
+                    .width(Length::Fill),
+                control("Cancel", Message::CloseDialog, idle).style(button::secondary),
+            ]
+            .align_y(alignment::Vertical::Center),
+            text(summary).size(13).style(muted_text),
+            text("Destination console").size(14),
+            row![
+                pick_list(
+                    target_choices,
+                    Some(dlg.target.clone()),
+                    Message::TransferPickTarget,
+                )
+                .width(Length::Fill),
+                control(
+                    if dlg.scanning { "Scanning…" } else { "Rescan" },
+                    Message::TransferScan,
+                    idle && !dlg.scanning,
+                )
+                .style(button::secondary),
+            ]
+            .spacing(8)
+            .align_y(alignment::Vertical::Center),
+        ]
+        .spacing(10);
+
+        if dlg.target == TransferTargetChoice::Manual {
+            let manual_fields: Element<'a, Message> = match dlg.manual_transport {
+                ManualTransport::Network => row![
+                    text_input("Destination Dreamcast IP or hostname", &dlg.host)
+                        .on_input(Message::TransferHostInput)
+                        .width(Length::Fill),
+                    text_input("Port", &dlg.port)
+                        .on_input(Message::TransferPortInput)
+                        .width(76),
+                ]
+                .spacing(8)
+                .into(),
+                ManualTransport::Serial => {
+                    text_input("/dev/cu.usbserial-… or COM3", &dlg.serial_device)
+                        .on_input(Message::TransferSerialInput)
+                        .width(Length::Fill)
+                        .into()
+                }
+            };
+            content = content.push(
                 row![
-                    text("Upload").size(17),
-                    iced::widget::space::horizontal().width(Length::Fill),
-                    control(
-                        "Choose VMS files…",
-                        Message::BrowseUploads,
-                        ready && self.endpoint.is_some()
+                    pick_list(
+                        [ManualTransport::Network, ManualTransport::Serial],
+                        Some(dlg.manual_transport),
+                        Message::TransferManualTransport,
                     )
-                    .style(button::secondary),
-                    control(
-                        "Upload",
-                        Message::Upload,
-                        ready && !self.uploads.is_empty() && self.endpoint.is_some()
-                    ),
+                    .width(195),
+                    manual_fields,
                 ]
                 .spacing(8)
                 .align_y(alignment::Vertical::Center),
-                options,
-                queue,
+            );
+        }
+
+        content = content
+            .push(
+                row![
+                    text("Destination VMU slot").size(14),
+                    pick_list(slot_choices, Some(dlg.dest_slot), Message::TransferPickDestSlot)
+                        .width(96),
+                    text(slot_hint.unwrap_or_default()).size(13).style(muted_text),
+                    iced::widget::space::horizontal().width(Length::Fill),
+                ]
+                .spacing(10)
+                .align_y(alignment::Vertical::Center),
+            )
+            .push(
+                checkbox(dlg.replace)
+                    .label("Replace matching files on destination VMU")
+                    .on_toggle_maybe(idle.then_some(Message::TransferToggleReplace)),
+            );
+
+        if !same_console {
+            content = content.push(
+                text("Cross-console transfers pull verified files through this computer and upload them to the destination Dreamcast.")
+                    .size(12)
+                    .style(muted_text),
+            );
+        }
+
+        if dlg.busy {
+            content = content.push(
+                text(if dlg.move_files {
+                    "Moving files…"
+                } else {
+                    "Copying files…"
+                })
+                .size(13)
+                .style(muted_text),
+            );
+        }
+        if let Some(error) = &dlg.error {
+            content = content.push(text(error).size(13).style(error_text));
+        }
+
+        let can_submit = idle
+            && (!same_console || dlg.dest_slot != dlg.source_slot)
+            && (dlg.target != TransferTargetChoice::Manual || dlg.manual_endpoint().is_ok());
+
+        content = content.push(
+            row![
+                iced::widget::space::horizontal().width(Length::Fill),
+                control("Cancel", Message::CloseDialog, idle).style(button::secondary),
+                control(verb, Message::TransferSubmit, can_submit),
             ]
-            .height(Length::Fill)
-            .spacing(9),
-        )
-        .height(Length::FillPortion(3))
-        .into()
+            .spacing(8),
+        );
+
+        panel(content).width(620).into()
     }
 
-    fn games_page(&self) -> Element<'_, Message> {
+    fn console_page<'a>(&'a self, console: &'a ConsoleSession) -> Element<'a, Message> {
         let ready = self.ready();
-        let connected = self.endpoint.is_some();
-        let query = self.remote_search.to_lowercase();
+        let clock_label = console
+            .system
+            .as_ref()
+            .and_then(|s| s.local_time)
+            .map(|dt| format!("{:02}:{:02}", dt.hour, dt.minute))
+            .unwrap_or_else(|| "--:--".into());
+        let health_badge = match console.health {
+            ConsoleHealth::Active => console
+                .system
+                .as_ref()
+                .map(|s| s.clock_status.to_string())
+                .unwrap_or_else(|| "Connected".into()),
+            ConsoleHealth::LaunchedGame(slot) => {
+                format!("Launched GDEMU slot {slot:02} — click Refresh when back in DreamPilot")
+            }
+            ConsoleHealth::ExitedToBios => {
+                "Exited to Dreamcast BIOS — click Refresh when back in DreamPilot".into()
+            }
+        };
+
+        let header = row![
+            column![
+                text(console.label()).size(24).font(Font {
+                    weight: iced::font::Weight::Semibold,
+                    ..Font::DEFAULT
+                }),
+                text(health_badge)
+                    .size(13)
+                    .style(if console.health == ConsoleHealth::Active {
+                        muted_text
+                    } else {
+                        warning_text
+                    }),
+            ]
+            .spacing(2)
+            .width(Length::Fill),
+            text(clock_label).size(18).font(Font {
+                weight: iced::font::Weight::Semibold,
+                ..Font::DEFAULT
+            }),
+            control("Refresh", Message::RefreshConsole, ready).style(button::secondary),
+        ]
+        .spacing(12)
+        .align_y(alignment::Vertical::Center);
+
+        let tab_btn = |label: &'static str, tab: ConsoleTab| {
+            control(label, Message::SelectConsoleTab(tab), ready)
+                .style(if console.tab == tab {
+                    button::primary
+                } else {
+                    button::secondary
+                })
+                .width(Length::Fill)
+        };
+        let tabs = row![
+            tab_btn("Games", ConsoleTab::Games),
+            tab_btn("VMUs", ConsoleTab::Vmus),
+            tab_btn("Connection", ConsoleTab::Connection),
+            tab_btn("System", ConsoleTab::System),
+        ]
+        .spacing(8);
+
+        let tab_body = match console.tab {
+            ConsoleTab::Games => self.console_games_tab(console),
+            ConsoleTab::Vmus => self.console_vmus_tab(console),
+            ConsoleTab::Connection => self.console_connection_tab(console),
+            ConsoleTab::System => self.console_system_tab(console),
+        };
+
+        column![header, tabs, tab_body]
+            .spacing(12)
+            .height(Length::Fill)
+            .into()
+    }
+
+    fn console_games_tab<'a>(&'a self, console: &'a ConsoleSession) -> Element<'a, Message> {
+        let ready = self.ready();
+        let query = console.game_search.to_lowercase();
         let mut games = Column::new().spacing(3);
         let mut visible = 0;
-        for game in &self.remote_games {
-            if !self.remote_filter.matches(game.favorite, &game.collections) {
+        for game in &console.games {
+            if !console.game_filter.matches(game.favorite, &game.collections) {
                 continue;
             }
             if !query.is_empty()
@@ -1596,96 +3296,1266 @@ impl App {
                 && !game
                     .collections
                     .iter()
-                    .any(|name| name.to_lowercase().contains(&query))
+                    .any(|c| c.to_lowercase().contains(&query))
             {
                 continue;
             }
             visible += 1;
-            let selected = self.remote_slot.parse::<u16>().ok() == Some(game.slot);
+            let selected = console.game_slot_input.parse::<u16>().ok() == Some(game.slot);
             let mut label = column![text(&game.title).size(15)]
                 .spacing(3)
                 .width(Length::Fill);
             if !game.collections.is_empty() {
-                label = label.push(text(game.collections.join("  ·  ")).size(12));
+                label = label.push(text(game.collections.join("  ·  ")).size(12).style(muted_text));
             }
             games = games.push(
                 button(
                     row![
-                        text(format!("{:02}", game.slot))
-                            .size(13)
-                            .style(move |theme| if selected {
-                                text::Style::default()
-                            } else {
-                                muted_text(theme)
-                            })
-                            .width(52),
+                        text(format!("{:02}", game.slot)).size(13).width(52),
                         label,
-                        text(if game.favorite { "★" } else { "" })
-                            .size(14)
-                            .width(18),
+                        text(if game.favorite { "★" } else { "" }).size(14).width(18),
                     ]
                     .align_y(alignment::Vertical::Center),
                 )
-                .on_press_maybe(ready.then(|| Message::RemoteSlot(game.slot.to_string())))
+                .on_press_maybe(ready.then(|| Message::GameSlotInput(game.slot.to_string())))
                 .style(if selected {
                     button::primary
                 } else {
                     button::text
                 })
-                .padding([9, 8])
+                .padding([8, 8])
                 .width(Length::Fill),
             );
         }
         if visible == 0 {
-            games = games.push(text(if self.remote_games.is_empty() { "Connect and refresh to load the game catalog. You can also launch by slot number." } else { "No games match this filter." }).size(14).style(muted_text));
+            let empty_msg = if console.system.as_ref().is_some_and(|s| !s.gdemu) {
+                "No GDEMU detected on this Dreamcast."
+            } else if console.games.is_empty() {
+                "No games loaded. Click Refresh games or launch by slot number."
+            } else {
+                "No games match this filter."
+            };
+            games = games.push(text(empty_msg).size(14).style(muted_text));
         }
-        column![
-            heading(
-                "Dreamcast games",
-                "Launch a game installed on the connected GDEMU."
-            ),
-            self.connection_panel(),
-            panel(
-                column![
-                    row![
-                        text_input("Search titles, slots, or collections", &self.remote_search)
-                            .on_input(Message::RemoteSearch)
-                            .width(Length::Fill),
-                        pick_list(
-                            filters(self.remote_games.iter().flat_map(|game| &game.collections)),
-                            Some(self.remote_filter.clone()),
-                            Message::RemoteFilter
-                        )
-                        .width(140),
-                        control("Refresh games", Message::RefreshGames, ready && connected)
-                            .style(button::secondary),
-                    ]
-                    .spacing(10),
-                    scrollable(games).height(Length::Fill),
-                    row![
-                        text("GDEMU slot").size(14),
-                        text_input("01–9999", &self.remote_slot)
-                            .on_input(Message::RemoteSlot)
-                            .width(96),
-                        iced::widget::space::horizontal().width(Length::Fill),
-                        control(
-                            "Launch game",
-                            Message::RequestLaunch,
-                            ready && connected && !self.remote_slot.is_empty()
-                        ),
-                    ]
-                    .spacing(10)
-                    .align_y(alignment::Vertical::Center),
+
+        panel(
+            column![
+                row![
+                    text_input("Search titles, slots, or collections", &console.game_search)
+                        .on_input(Message::GameSearch)
+                        .width(Length::Fill),
+                    pick_list(
+                        filters(console.games.iter().flat_map(|g| &g.collections)),
+                        Some(console.game_filter.clone()),
+                        Message::GameFilter,
+                    )
+                    .width(150),
+                    control("Refresh games", Message::RefreshGames, ready)
+                        .style(button::secondary),
                 ]
-                .height(Length::Fill)
+                .spacing(10),
+                scrollable(games).height(Length::Fill),
+                row![
+                    text("GDEMU slot").size(14),
+                    text_input("01–9999", &console.game_slot_input)
+                        .on_input(Message::GameSlotInput)
+                        .width(96),
+                    iced::widget::space::horizontal().width(Length::Fill),
+                    control(
+                        "Launch game",
+                        Message::RequestLaunchGame,
+                        ready && !console.game_slot_input.is_empty(),
+                    ),
+                ]
+                .spacing(10)
+                .align_y(alignment::Vertical::Center),
+            ]
+            .spacing(10)
+            .height(Length::Fill),
+        )
+        .height(Length::Fill)
+        .into()
+    }
+
+    fn console_vmus_tab<'a>(&'a self, console: &'a ConsoleSession) -> Element<'a, Message> {
+        match console.vmu_view {
+            VmuSubView::Grid => self.vmu_grid_view(console),
+            VmuSubView::Files => self.vmu_files_view(console),
+            VmuSubView::Customize => self.vmu_customize_view(console),
+        }
+    }
+
+    fn vmu_grid_view<'a>(&'a self, console: &'a ConsoleSession) -> Element<'a, Message> {
+        let ready = self.ready();
+        let mut grid = Column::new().spacing(10);
+        for port in 0..4usize {
+            let left = self.vmu_grid_card(console, &console.slots[port * 2]);
+            let right = self.vmu_grid_card(console, &console.slots[port * 2 + 1]);
+            grid = grid.push(row![left, right].spacing(10));
+        }
+
+        let readable = console.readable_slots();
+        let mut batch_checks = row![text("Batch slots:").size(13).style(muted_text)]
+            .spacing(10)
+            .align_y(alignment::Vertical::Center);
+        for slot in &readable {
+            let s = *slot;
+            batch_checks = batch_checks.push(
+                checkbox(console.batch_slots.contains(&s))
+                    .label(s.to_string())
+                    .on_toggle_maybe(ready.then_some(move |c| Message::MarkBatchSlot(s, c)))
+                    .size(15)
+                    .text_size(13),
+            );
+        }
+        if readable.is_empty() {
+            batch_checks = batch_checks.push(text("No readable VMUs").size(12).style(muted_text));
+        }
+
+        let upload_slot = console
+            .batch_slots
+            .first()
+            .copied()
+            .or_else(|| readable.first().copied());
+        let batch_bar = panel(
+            row![
+                batch_checks,
+                iced::widget::space::horizontal().width(Length::Fill),
+                control(
+                    "Upload .vms…",
+                    Message::OpenVmuUpload(upload_slot.unwrap_or(Slot { controller: 0, number: 1 })),
+                    ready && upload_slot.is_some(),
+                )
+                .style(button::secondary),
+                control(
+                    "Download installed game(s)…",
+                    Message::DownloadInstalled,
+                    ready && !console.batch_slots.is_empty(),
+                )
+                .style(button::secondary),
+                control("Scan VMUs", Message::RefreshSlots, ready).style(button::secondary),
+            ]
+            .spacing(10)
+            .align_y(alignment::Vertical::Center),
+        );
+
+        column![scrollable(grid).height(Length::Fill), batch_bar]
+            .spacing(10)
+            .height(Length::Fill)
+            .into()
+    }
+
+    fn vmu_grid_card<'a>(
+        &'a self,
+        _console: &'a ConsoleSession,
+        info: &'a SlotInfo,
+    ) -> Element<'a, Message> {
+        let ready = self.ready();
+        let slot = info.slot;
+
+        let vmu_graphic: Element<'a, Message> = if info.presence == SlotPresence::Ready && info.readable
+        {
+            pixel_art::view(
+                pixel_art::render_vmu_shell(&info.appearance, info.vmu_icon.as_ref(), false),
+                1.5,
+                0.0,
+                None,
+                None,
+            )
+        } else {
+            let warning = info.presence == SlotPresence::Ready && !info.readable;
+            pixel_art::view(
+                pixel_art::render_vmu_shell_empty(warning),
+                1.5,
+                0.0,
+                None,
+                None,
+            )
+        };
+
+        let status_line = match info.presence {
+            SlotPresence::NoController => "No controller".into(),
+            SlotPresence::Empty => "Empty slot".into(),
+            SlotPresence::Ready if !info.readable => "Unformatted / unreadable".into(),
+            SlotPresence::Ready if info.capacity_known => {
+                format!("{} / {} blocks free", info.free_blocks, info.total_blocks)
+            }
+            SlotPresence::Ready => "Readable VMU".into(),
+        };
+        let sub_line = if info.presence == SlotPresence::Ready && info.readable {
+            if !info.game_title.is_empty() {
+                info.game_title.clone()
+            } else if !info.game_name.is_empty() {
+                info.game_name.clone()
+            } else if info.appearance.has_icondata {
+                "Custom icon (ICONDATA_VMS)".into()
+            } else {
+                format!(
+                    "#{} {}",
+                    info.appearance.icon_shape,
+                    info.appearance.shape_name()
+                )
+            }
+        } else {
+            String::new()
+        };
+
+        let mut mid = column![
+            row![
+                text(slot.to_string()).size(16).font(Font {
+                    weight: iced::font::Weight::Semibold,
+                    ..Font::DEFAULT
+                }),
+                text(status_line)
+                    .size(13)
+                    .style(if info.presence == SlotPresence::Ready && !info.readable {
+                        warning_text
+                    } else {
+                        muted_text
+                    }),
+            ]
+            .spacing(8)
+            .align_y(alignment::Vertical::Center),
+        ]
+        .spacing(4)
+        .width(Length::Fill);
+
+        if !sub_line.is_empty() {
+            mid = mid.push(text(sub_line).size(12).style(muted_text));
+        }
+
+        let mut actions = row![].spacing(6);
+        if info.presence == SlotPresence::Ready && info.readable {
+            actions = actions
+                .push(control("Open", Message::OpenVmuSlot(slot), ready))
+                .push(
+                    control("Customize", Message::OpenCustomizeVmu(slot), ready)
+                        .style(button::secondary),
+                )
+                .push(
+                    control("Format", Message::RequestFormatVmu(slot), ready)
+                        .style(button::secondary),
+                );
+        } else if info.presence == SlotPresence::Ready {
+            actions = actions.push(
+                control("Format VMU", Message::RequestFormatVmu(slot), ready)
+                    .style(button::danger),
+            );
+        }
+        mid = mid.push(actions);
+
+        let mut card_row = row![vmu_graphic, mid]
+            .spacing(12)
+            .align_y(alignment::Vertical::Center);
+
+        if let Some(game_art) = &info.game_icon {
+            let frame_idx =
+                animation_frame(self.anim_ticks, game_art.frames.len(), game_art.anim_speed);
+            if let Some(frame) = game_art.frames.get(frame_idx) {
+                card_row = card_row.push(pixel_art::view(
+                    frame.clone(),
+                    1.5,
+                    3.0,
+                    Some(Color::from_rgb8(24, 32, 46)),
+                    Some(Color::from_rgb8(72, 92, 120)),
+                ));
+            }
+        }
+
+        panel(card_row).width(Length::Fill).into()
+    }
+
+    fn vmu_files_view<'a>(&'a self, console: &'a ConsoleSession) -> Element<'a, Message> {
+        let ready = self.ready();
+        let Some(slot) = console.active_slot else {
+            return self.vmu_grid_view(console);
+        };
+        let info = console.slot_info(slot);
+        let catalog = console.active_catalog();
+        let capacity = match catalog
+            .and_then(|c| c.free_blocks.zip(c.total_blocks))
+            .or_else(|| info.capacity_known.then_some((info.free_blocks, info.total_blocks)))
+        {
+            Some((free, total)) => format!("{free} / {total} blocks free"),
+            None => "Connected".into(),
+        };
+
+        let top_bar = panel(
+            row![
+                control("← All VMUs", Message::BackToVmuGrid, ready).style(button::secondary),
+                text(format!("VMU {slot}")).size(17).font(Font {
+                    weight: iced::font::Weight::Semibold,
+                    ..Font::DEFAULT
+                }),
+                text(capacity).size(13).style(muted_text),
+                iced::widget::space::horizontal().width(Length::Fill),
+                control("Refresh", Message::RefreshFiles, ready).style(button::secondary),
+                control("Customize", Message::OpenCustomizeVmu(slot), ready)
+                    .style(button::secondary),
+                control("Format", Message::RequestFormatVmu(slot), ready).style(button::danger),
+            ]
+            .spacing(8)
+            .align_y(alignment::Vertical::Center),
+        );
+
+        let files = catalog.map(|c| c.files.as_slice()).unwrap_or(&[]);
+        let show_icons = catalog
+            .is_some_and(|c| c.icons_supported || c.files.iter().any(|f| f.icon.is_some()));
+        let mut list = Column::new().spacing(4);
+        for (index, file) in files.iter().enumerate() {
+            let marked = console.selected_files.contains(&index);
+            let inspected = console.inspected_file == Some(index);
+            let prot = if file.protected { " [Prot]" } else { "" };
+            let meta = if file.modified.is_empty() {
+                format!("{} · {} blk{prot}", file.kind_label(), file.blocks)
+            } else {
+                format!(
+                    "{} · {} blk{prot} · {}",
+                    file.kind_label(),
+                    file.blocks,
+                    file.modified
+                )
+            };
+            let mut item_row = row![]
+                .spacing(8)
+                .align_y(alignment::Vertical::Center)
+                .width(Length::Fill);
+            if show_icons {
+                let icon_view: Element<'a, Message> = match &file.icon {
+                    Some(icon) => pixel_art::view(
+                        icon.clone(),
+                        1.0,
+                        2.0,
+                        Some(Color::from_rgb8(24, 32, 46)),
+                        Some(Color::from_rgb8(72, 92, 120)),
+                    ),
+                    None => container(iced::widget::space::horizontal())
+                        .width(36)
+                        .height(36)
+                        .style(|_| {
+                            container::Style::default()
+                                .background(Color::from_rgb8(24, 32, 46))
+                                .border(
+                                    border::rounded(5)
+                                        .width(1)
+                                        .color(Color::from_rgb8(58, 74, 96)),
+                                )
+                        })
+                        .into(),
+                };
+                item_row = item_row.push(icon_view);
+            }
+            item_row = item_row.push(
+                column![
+                    text(&file.display_name).size(14),
+                    text(meta).size(11).style(muted_text),
+                ]
+                .spacing(2)
+                .width(Length::Fill),
+            );
+            list = list.push(
+                row![
+                    checkbox(marked)
+                        .on_toggle_maybe(ready.then_some(move |c| Message::ToggleMarkFile(index, c)))
+                        .size(16),
+                    button(item_row)
+                        .padding([5, 8])
+                        .width(Length::Fill)
+                        .style(if inspected {
+                            button::primary
+                        } else {
+                            button::text
+                        })
+                        .on_press_maybe(ready.then_some(Message::InspectFile(index))),
+                ]
+                .spacing(6)
+                .align_y(alignment::Vertical::Center),
+            );
+        }
+        if files.is_empty() {
+            list = list.push(text("No files on this VMU.").size(14).style(muted_text));
+        }
+
+        let has_sel = !console.selected_files.is_empty();
+        let has_files = !files.is_empty();
+        let left_panel = panel(
+            column![
+                row![
+                    text(format!("Files ({})", files.len())).size(15),
+                    iced::widget::space::horizontal().width(Length::Fill),
+                    control("Select all", Message::MarkAllFiles(true), ready && has_files)
+                        .style(button::secondary),
+                    control("Clear", Message::MarkAllFiles(false), ready && has_sel)
+                        .style(button::secondary),
+                ]
+                .spacing(6)
+                .align_y(alignment::Vertical::Center),
+                scrollable(list).height(Length::Fill),
+                row![
+                    control(
+                        "Copy…",
+                        Message::OpenTransferDialog {
+                            move_files: false,
+                            all_files: false,
+                        },
+                        ready && has_sel,
+                    )
+                    .style(button::secondary),
+                    control(
+                        "Move…",
+                        Message::OpenTransferDialog {
+                            move_files: true,
+                            all_files: false,
+                        },
+                        ready && has_sel,
+                    )
+                    .style(button::secondary),
+                    control(
+                        "Copy all…",
+                        Message::OpenTransferDialog {
+                            move_files: false,
+                            all_files: true,
+                        },
+                        ready && has_files,
+                    )
+                    .style(button::secondary),
+                    control(
+                        "Delete",
+                        Message::RequestDeleteFiles { all: false },
+                        ready && has_sel,
+                    )
+                    .style(button::danger),
+                ]
+                .spacing(6),
+                row![
+                    control(
+                        "Download selected…",
+                        Message::DownloadSelected,
+                        ready && has_sel,
+                    )
+                    .style(button::secondary),
+                    control(
+                        "Download installed game…",
+                        Message::DownloadInstalled,
+                        ready && files.iter().any(RichFile::is_game),
+                    )
+                    .style(button::secondary),
+                ]
+                .spacing(6),
+            ]
+            .spacing(8)
+            .height(Length::Fill),
+        )
+        .width(Length::FillPortion(6))
+        .height(Length::Fill);
+
+        let right_tabs = row![
+            control(
+                "Details",
+                Message::SelectVmuRightPane(VmuRightPane::Details),
+                ready,
+            )
+            .style(if console.vmu_right_pane == VmuRightPane::Details {
+                button::primary
+            } else {
+                button::secondary
+            }),
+            control(
+                "VMS Header",
+                Message::SelectVmuRightPane(VmuRightPane::Header),
+                ready,
+            )
+            .style(if console.vmu_right_pane == VmuRightPane::Header {
+                button::primary
+            } else {
+                button::secondary
+            }),
+            control(
+                format!("Upload ({})", console.uploads.len()),
+                Message::SelectVmuRightPane(VmuRightPane::Upload),
+                ready,
+            )
+            .style(if console.vmu_right_pane == VmuRightPane::Upload {
+                button::primary
+            } else {
+                button::secondary
+            }),
+        ]
+        .spacing(6);
+
+        let right_body = match console.vmu_right_pane {
+            VmuRightPane::Details => self.vmu_details_pane(console),
+            VmuRightPane::Header => self.vmu_header_pane(console),
+            VmuRightPane::Upload => self.vmu_upload_pane(console),
+        };
+
+        let right_panel = panel(
+            column![right_tabs, scrollable(right_body).height(Length::Fill)]
+                .spacing(10)
+                .height(Length::Fill),
+        )
+        .width(Length::FillPortion(5))
+        .height(Length::Fill);
+
+        column![
+            top_bar,
+            row![left_panel, right_panel]
+                .spacing(10)
+                .height(Length::Fill),
+        ]
+        .spacing(10)
+        .height(Length::Fill)
+        .into()
+    }
+
+    fn vmu_details_pane<'a>(&'a self, console: &'a ConsoleSession) -> Element<'a, Message> {
+        let Some(details) = console.active_file_details() else {
+            return text("Click any file on the left to inspect its VMS artwork and metadata.")
+                .size(13)
+                .style(muted_text)
+                .into();
+        };
+        let ready = self.ready();
+
+        let mut col = Column::new().spacing(8);
+
+        let mut art_row = row![].spacing(12).align_y(alignment::Vertical::Center);
+        if !details.icons.is_empty() {
+            let frame_idx = animation_frame(
+                self.anim_ticks,
+                details.icons.len(),
+                details.icon_anim_speed,
+            );
+            let mut icon_menu = Column::new().spacing(2).push(context_menu_item(
+                "Save As…",
+                Message::SaveArtAs(SaveArtTarget::Icon {
+                    frame: frame_idx,
+                    animated_gif: false,
+                }),
+            ));
+            if details.icons.len() > 1 {
+                icon_menu = icon_menu.push(context_menu_item(
+                    "Save Animated GIF…",
+                    Message::SaveArtAs(SaveArtTarget::Icon {
+                        frame: frame_idx,
+                        animated_gif: true,
+                    }),
+                ));
+            }
+            art_row = art_row.push(context_menu::view(
+                pixel_art::view(
+                    details.icons[frame_idx].clone(),
+                    2.0,
+                    4.0,
+                    Some(Color::from_rgb8(26, 34, 48)),
+                    Some(Color::from_rgb8(82, 100, 126)),
+                ),
+                context_menu_card(icon_menu),
+                ready,
+            ));
+        }
+        if let Some(eye) = &details.eyecatch {
+            let eye_menu = Column::new().spacing(2).push(context_menu_item(
+                "Save As…",
+                Message::SaveArtAs(SaveArtTarget::Eyecatch),
+            ));
+            art_row = art_row.push(context_menu::view(
+                pixel_art::view(
+                    eye.clone(),
+                    2.0,
+                    4.0,
+                    Some(Color::from_rgb8(26, 34, 48)),
+                    Some(Color::from_rgb8(82, 100, 126)),
+                ),
+                context_menu_card(eye_menu),
+                ready,
+            ));
+        }
+        if !details.icons.is_empty() || details.eyecatch.is_some() {
+            col = col.push(art_row).push(
+                text("Right-click artwork to save as an image.")
+                    .size(11)
+                    .style(muted_text),
+            );
+        }
+
+        col = col
+            .push(text(&details.file.display_name).size(16).font(Font {
+                weight: iced::font::Weight::Semibold,
+                ..Font::DEFAULT
+            }))
+            .push(
+                text(format!(
+                    "{} · {} block(s) · {}",
+                    details.file.kind_label(),
+                    details.file.blocks,
+                    if details.file.protected {
+                        "Copy protected"
+                    } else {
+                        "Copyable"
+                    }
+                ))
+                .size(13)
+                .style(muted_text),
+            );
+
+        if !details.file.modified.is_empty() {
+            col = col.push(text(format!("Modified: {}", details.file.modified)).size(13));
+        }
+        if !details.short_description.is_empty() {
+            col = col.push(text(format!("Short title: {}", details.short_description)).size(13));
+        }
+        if !details.long_description.is_empty() {
+            col = col.push(text(format!("Description: {}", details.long_description)).size(13));
+        }
+        if !details.application.is_empty() {
+            col = col.push(text(format!("Application: {}", details.application)).size(13));
+        }
+        if details.kind == DetailsKind::IconData {
+            col = col.push(
+                text("Format: Dreamcast BIOS custom VMU icon (ICONDATA_VMS)")
+                    .size(12)
+                    .style(muted_text),
+            );
+        } else if !details.has_header {
+            col = col.push(
+                text("This file does not have a standard 128-byte VMS header.")
+                    .size(12)
+                    .style(muted_text),
+            );
+        }
+        if details.artwork_truncated {
+            col = col.push(
+                text("Note: VMS artwork appears truncated or invalid.")
+                    .size(12)
+                    .style(warning_text),
+            );
+        }
+        col.into()
+    }
+
+    fn vmu_header_pane<'a>(&'a self, console: &'a ConsoleSession) -> Element<'a, Message> {
+        let Some(details) = console.active_file_details() else {
+            return text("Click any file on the left to inspect its raw VMS header fields.")
+                .size(13)
+                .style(muted_text)
+                .into();
+        };
+        if !details.has_header {
+            return text("No standard VMS header for this file.")
+                .size(13)
+                .style(muted_text)
+                .into();
+        }
+        let eye_desc = match details.eyecatch_type {
+            0 => "None (0)",
+            1 => "16-bit ARGB4444 (1)",
+            2 => "256-color paletted (2)",
+            3 => "16-color paletted (3)",
+            _ => "Unknown",
+        };
+        let reserved_hex: String = details
+            .reserved
+            .iter()
+            .map(|b| format!("{b:02X}"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let palette_hex: String = details
+            .icon_palette
+            .iter()
+            .map(|w| format!("{w:04X}"))
+            .collect::<Vec<_>>()
+            .join(" ");
+
+        column![
+            text(format!("Filename hex: {}", details.file.name_hex())).size(12),
+            text(format!("Header offset: {} block(s)", details.header_offset)).size(13),
+            text(format!("Icon frames: {}", details.icon_count)).size(13),
+            text(format!(
+                "Animation speed: {} tick(s) (1/30s)",
+                details.icon_anim_speed
+            ))
+            .size(13),
+            text(format!("Eyecatch type: {eye_desc}")).size(13),
+            text(format!("CRC-16: 0x{:04X}", details.crc)).size(13),
+            text(format!("Data length: {} bytes", details.data_length)).size(13),
+            text("Palette (ARGB4444):").size(12).style(muted_text),
+            text(palette_hex).size(11),
+            text("Reserved (20 bytes):").size(12).style(muted_text),
+            text(reserved_hex).size(11),
+        ]
+        .spacing(6)
+        .into()
+    }
+
+    fn vmu_upload_pane<'a>(&'a self, console: &'a ConsoleSession) -> Element<'a, Message> {
+        let ready = self.ready();
+        let readable = console.readable_slots();
+        let mut staged = Column::new().spacing(6);
+        for (index, upload) in console.uploads.iter().enumerate() {
+            let fname = upload
+                .path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| upload.path.display().to_string());
+            staged = staged.push(
+                row![
+                    text(fname).size(13).width(Length::Fill),
+                    pick_list(readable.clone(), upload.slot, move |slot| {
+                        Message::UploadSlot(index, slot)
+                    })
+                    .placeholder("Auto")
+                    .width(78),
+                    control("×", Message::RemoveUpload(index), ready).style(button::secondary),
+                ]
+                .spacing(6)
+                .align_y(alignment::Vertical::Center),
+            );
+        }
+        if console.uploads.is_empty() {
+            staged = staged.push(
+                text("Choose one or more .vms files to upload to this Dreamcast.")
+                    .size(13)
+                    .style(muted_text),
+            );
+        }
+
+        let mut col = column![
+            control("Choose .vms files…", Message::BrowseUploads, ready).style(button::secondary),
+            staged,
+            checkbox(console.upload_data)
+                .label("Install as data file")
+                .on_toggle_maybe(ready.then_some(Message::UploadData)),
+            checkbox(console.upload_replace)
+                .label("Replace existing file or game")
+                .on_toggle_maybe(ready.then_some(Message::UploadReplace)),
+        ]
+        .spacing(8);
+
+        if console.uploads.len() <= 1 {
+            col = col.push(
+                text_input("Optional on-card filename (max 12 ASCII)", &console.upload_name)
+                    .on_input(Message::UploadName),
+            );
+        }
+
+        col = col.push(control(
+            "Upload to VMU",
+            Message::UploadRun,
+            ready && !console.uploads.is_empty(),
+        ));
+        col.into()
+    }
+
+    fn vmu_customize_view<'a>(&'a self, console: &'a ConsoleSession) -> Element<'a, Message> {
+        let ready = self.ready();
+        let Some(slot) = console.customize_slot.or(console.active_slot) else {
+            return self.vmu_grid_view(console);
+        };
+        let info = console.slot_info(slot);
+        let app = console.customize_appearance.unwrap_or(info.appearance);
+
+        let show_custom = app.has_icondata && !console.customize_clear_icondata;
+        let preview_icon = if show_custom {
+            info.vmu_icon.clone()
+        } else {
+            console
+                .bios_icon_cache
+                .get(&app.icon_shape)
+                .copied()
+                .map(VmuIconArt::Mono)
+        };
+
+        let preview_widget: Element<'a, Message> = pixel_art::view(
+            pixel_art::render_vmu_shell(&app, preview_icon.as_ref(), true),
+            2.0,
+            1.0,
+            Some(Color::from_rgb8(38, 46, 60)),
+            Some(Color::from_rgb8(90, 108, 134)),
+        );
+
+        let back_msg = if console.active_slot == Some(slot) {
+            Message::OpenVmuSlot(slot)
+        } else {
+            Message::BackToVmuGrid
+        };
+
+        let current_preset = if !app.use_custom_color {
+            Some("Default".to_owned())
+        } else {
+            vmu_icon::COLOR_PRESETS
+                .iter()
+                .skip(1)
+                .find(|p| {
+                    p.red == app.red
+                        && p.green == app.green
+                        && p.blue == app.blue
+                        && p.alpha == app.alpha
+                })
+                .map(|p| p.name.to_owned())
+        };
+
+        let mut controls = column![
+            row![
+                text("Built-in BIOS icon").size(14).width(150),
+                pick_list(
+                    &self.vmu_shape_options[..],
+                    console.customize_shape_choice.as_ref(),
+                    Message::VmuShapeChoice,
+                )
+                .width(240),
+            ]
+            .spacing(10)
+            .align_y(alignment::Vertical::Center),
+            row![
+                text("Color preset").size(14).width(150),
+                pick_list(
+                    &self.vmu_preset_options[..],
+                    current_preset,
+                    Message::VmuColorPreset,
+                )
+                .placeholder("Custom")
+                .width(200),
+            ]
+            .spacing(10)
+            .align_y(alignment::Vertical::Center),
+            row![
+                text("Custom color").size(14).width(150),
+                text_input("#RRGGBB, #RRGGBBAA, or default", &console.customize_color_input)
+                    .on_input(Message::VmuColorInput)
+                    .width(240),
+            ]
+            .spacing(10)
+            .align_y(alignment::Vertical::Center),
+        ]
+        .spacing(10);
+
+        if app.has_icondata {
+            controls = controls.push(
+                checkbox(console.customize_clear_icondata)
+                    .label("Remove ICONDATA_VMS on Apply (restore built-in BIOS icon)")
+                    .on_toggle_maybe(ready.then_some(Message::VmuClearIconData)),
+            );
+        }
+
+        controls = controls
+            .push(
+                row![
+                    control("Apply icon & color", Message::ApplyVmuAppearance, ready),
+                    control(
+                        "Remove ICONDATA_VMS now",
+                        Message::ClearCustomIconNow,
+                        ready && app.has_icondata,
+                    )
+                    .style(button::secondary),
+                ]
+                .spacing(8),
+            )
+            .push(iced::widget::space::vertical().height(10))
+            .push(text("Custom image icon (ICONDATA_VMS)").size(15))
+            .push(
+                text("Import PNG, JPEG, GIF, BMP, WebP, ICO, PPM/PGM, or a raw ICONDATA_VMS file. Converted automatically to a 16-color icon + 1-bit VMU LCD bitmap.")
+                    .size(12)
+                    .style(muted_text),
+            )
+            .push(
+                row![
+                    checkbox(console.vmu_invert_lcd)
+                        .label("Invert monochrome LCD")
+                        .on_toggle_maybe(ready.then_some(Message::VmuInvertLcd)),
+                    control("Import custom image…", Message::BrowseCustomIcon, ready)
+                        .style(button::secondary),
+                ]
                 .spacing(12)
+                .align_y(alignment::Vertical::Center),
+            );
+
+        column![
+            panel(
+                row![
+                    control("← Back", back_msg, ready).style(button::secondary),
+                    text(format!("Customize VMU {slot}")).size(17).font(Font {
+                        weight: iced::font::Weight::Semibold,
+                        ..Font::DEFAULT
+                    }),
+                    iced::widget::space::horizontal().width(Length::Fill),
+                ]
+                .spacing(10)
+                .align_y(alignment::Vertical::Center),
+            ),
+            panel(
+                row![
+                    column![
+                        preview_widget,
+                        text(if show_custom {
+                            "ICONDATA_VMS".into()
+                        } else {
+                            format!("#{} {}", app.icon_shape, app.shape_name())
+                        })
+                        .size(13),
+                        text(app.color_summary()).size(12).style(muted_text),
+                    ]
+                    .spacing(6)
+                    .align_x(alignment::Horizontal::Center)
+                    .width(180),
+                    controls.width(Length::Fill),
+                ]
+                .spacing(20)
+                .align_y(alignment::Vertical::Top),
             )
             .height(Length::Fill),
         ]
+        .spacing(10)
         .height(Length::Fill)
-        .spacing(12)
         .into()
     }
+
+    fn console_connection_tab<'a>(&'a self, console: &'a ConsoleSession) -> Element<'a, Message> {
+        let ready = self.ready();
+        let net_card = if let Some(sys) = &console.system {
+            let state = if sys.net_ready {
+                "Ready"
+            } else if sys.waiting_dial {
+                "Ready to dial DreamPi"
+            } else if sys.network == NetworkKind::Modem && sys.modem_connected {
+                "Connecting"
+            } else if sys.network == NetworkKind::Ethernet {
+                "No IP address"
+            } else {
+                "Unavailable"
+            };
+            let detail = if let Some(ip) = &sys.ip {
+                format!("IP address: {ip} (TCP {DEFAULT_PORT})")
+            } else if sys.waiting_dial {
+                "Press A on the Dreamcast controller to dial DreamPi.".into()
+            } else {
+                "No active IPv4 address.".into()
+            };
+            panel(
+                column![
+                    row![
+                        text(sys.network.to_string()).size(16).width(Length::Fill),
+                        text(state).size(13).style(muted_text),
+                    ],
+                    text(detail).size(13).style(muted_text),
+                ]
+                .spacing(6),
+            )
+        } else {
+            panel(
+                column![
+                    text("Network").size(16),
+                    text("Detailed receiver status requires a current DreamPilot receiver.")
+                        .size(13)
+                        .style(muted_text),
+                ]
+                .spacing(6),
+            )
+        };
+
+        let serial_card = panel(
+            column![
+                text("Dreamcast rear serial port").size(16),
+                text(
+                    console
+                        .system
+                        .as_ref()
+                        .map(|s| s.serial.to_string())
+                        .unwrap_or_else(|| "Unknown (older receiver)".into())
+                )
+                .size(13)
+                .style(muted_text),
+            ]
+            .spacing(6),
+        );
+
+        let id_text = console
+            .receiver_id
+            .map(|id| id.iter().map(|b| format!("{b:02x}")).collect::<String>())
+            .unwrap_or_else(|| "Unavailable".into());
+
+        let session_card = panel(
+            column![
+                text("Desktop connection").size(16),
+                text(format!("Endpoint: {}", console.endpoint)).size(13),
+                text(format!("Receiver ID: {id_text}")).size(13).style(muted_text),
+                text(format!(
+                    "GDEMU: {}",
+                    console.system.as_ref().map_or("Unknown", |s| if s.gdemu {
+                        "Detected"
+                    } else {
+                        "Not detected"
+                    })
+                ))
+                .size(13)
+                .style(muted_text),
+                row![
+                    control("Reconnect / Refresh", Message::RefreshConsole, ready)
+                        .style(button::secondary),
+                    control(
+                        "Disconnect console",
+                        Message::DisconnectConsole(console.id),
+                        ready,
+                    )
+                    .style(button::danger),
+                ]
+                .spacing(8),
+            ]
+            .spacing(8),
+        );
+
+        column![net_card, serial_card, session_card]
+            .spacing(10)
+            .height(Length::Fill)
+            .into()
+    }
+
+    fn console_system_tab<'a>(&'a self, console: &'a ConsoleSession) -> Element<'a, Message> {
+        let ready = self.ready();
+        let has_syst = console.system.is_some();
+        let sys = console.system.as_ref();
+
+        let clock_status = sys
+            .map(|s| s.clock_status.to_string())
+            .unwrap_or_else(|| "Unknown (older receiver)".into());
+        let ntp_enabled = sys.map(|s| s.ntp_enabled);
+        let current_time = sys
+            .and_then(|s| s.local_time)
+            .map_or_else(|| "Unknown".into(), |dt| dt.to_string());
+        let cp_enabled = console.current_checkpoint();
+        let cp_summary = sys
+            .map(SystemState::checkpoint_summary)
+            .unwrap_or_else(|| match cp_enabled {
+                Some(true) => "On",
+                Some(false) => "Off",
+                None => "Unknown",
+            });
+
+        let clock_panel = panel(
+            column![
+                text("Clock").size(16),
+                row![
+                    text("Clock sync").size(14).width(140),
+                    text(clock_status).size(14).width(Length::Fill),
+                    control(
+                        "NTP",
+                        Message::SetClockNtp(true),
+                        ready && has_syst && ntp_enabled != Some(true),
+                    )
+                    .style(if ntp_enabled == Some(true) {
+                        button::primary
+                    } else {
+                        button::secondary
+                    }),
+                    control(
+                        "Manual",
+                        Message::SetClockNtp(false),
+                        ready && has_syst && ntp_enabled != Some(false),
+                    )
+                    .style(if ntp_enabled == Some(false) {
+                        button::primary
+                    } else {
+                        button::secondary
+                    }),
+                ]
+                .spacing(8)
+                .align_y(alignment::Vertical::Center),
+                row![
+                    text("Date & time").size(14).width(140),
+                    text(current_time).size(14).width(140),
+                    text_input("YYYY-MM-DD HH:MM", &console.clock_input)
+                        .on_input(Message::ClockInput)
+                        .width(Length::Fill),
+                    control(
+                        "Set manual time",
+                        Message::ApplyManualClock,
+                        ready && has_syst && LocalDateTime::parse(&console.clock_input).is_ok(),
+                    )
+                    .style(button::secondary),
+                    control(
+                        "Use computer time",
+                        Message::SyncClockToComputer,
+                        ready && has_syst,
+                    )
+                    .style(button::secondary),
+                ]
+                .spacing(8)
+                .align_y(alignment::Vertical::Center),
+                row![
+                    text("BIOS checkpoint").size(14).width(140),
+                    text(cp_summary).size(14).style(muted_text).width(Length::Fill),
+                    control(
+                        "On",
+                        Message::SetCheckpoint(true),
+                        ready && cp_enabled != Some(true),
+                    )
+                    .style(if cp_enabled == Some(true) {
+                        button::primary
+                    } else {
+                        button::secondary
+                    }),
+                    control(
+                        "Off",
+                        Message::SetCheckpoint(false),
+                        ready && cp_enabled != Some(false),
+                    )
+                    .style(if cp_enabled == Some(false) {
+                        button::primary
+                    } else {
+                        button::secondary
+                    }),
+                ]
+                .spacing(8)
+                .align_y(alignment::Vertical::Center),
+            ]
+            .spacing(10),
+        );
+
+        let bios_ok = sys.is_some_and(|s| s.bios_available);
+        let bios_panel = panel(
+            column![
+                text("BIOS settings").size(16),
+                row![
+                    text("Language").size(14).width(140),
+                    pick_list(
+                        &BiosLanguage::ALL[..],
+                        sys.filter(|s| s.bios_available).map(|s| s.language),
+                        Message::SetBiosLanguage,
+                    )
+                    .placeholder(if has_syst { "Unavailable" } else { "Older receiver" })
+                    .width(160),
+                    iced::widget::space::horizontal().width(Length::Fill),
+                    text("Audio").size(14),
+                    control(
+                        "Stereo",
+                        Message::SetBiosAudio(true),
+                        ready && bios_ok && sys.is_some_and(|s| !s.stereo),
+                    )
+                    .style(if bios_ok && sys.is_some_and(|s| s.stereo) {
+                        button::primary
+                    } else {
+                        button::secondary
+                    }),
+                    control(
+                        "Mono",
+                        Message::SetBiosAudio(false),
+                        ready && bios_ok && sys.is_some_and(|s| s.stereo),
+                    )
+                    .style(if bios_ok && sys.is_some_and(|s| !s.stereo) {
+                        button::primary
+                    } else {
+                        button::secondary
+                    }),
+                ]
+                .spacing(8)
+                .align_y(alignment::Vertical::Center),
+                row![
+                    text("Auto start").size(14).width(140),
+                    control(
+                        "On",
+                        Message::SetBiosAutostart(true),
+                        ready && bios_ok && sys.is_some_and(|s| !s.autostart),
+                    )
+                    .style(if bios_ok && sys.is_some_and(|s| s.autostart) {
+                        button::primary
+                    } else {
+                        button::secondary
+                    }),
+                    control(
+                        "Off",
+                        Message::SetBiosAutostart(false),
+                        ready && bios_ok && sys.is_some_and(|s| s.autostart),
+                    )
+                    .style(if bios_ok && sys.is_some_and(|s| !s.autostart) {
+                        button::primary
+                    } else {
+                        button::secondary
+                    }),
+                    iced::widget::space::horizontal().width(Length::Fill),
+                    control(
+                        "Exit to Dreamcast BIOS",
+                        Message::RequestExitBios,
+                        ready && has_syst,
+                    )
+                    .style(button::danger),
+                ]
+                .spacing(8)
+                .align_y(alignment::Vertical::Center),
+            ]
+            .spacing(10),
+        );
+
+        let mut zones = Column::new().spacing(2);
+        let valid_offset = timezone::parse_offset(&console.timezone_offset).is_ok();
+        let mut visible = 0;
+        for name in timezone::names()
+            .filter(|zone| timezone::matches_search(zone, &console.timezone_search))
+        {
+            visible += 1;
+            let selected = console.timezone_choice.as_deref() == Some(name);
+            zones = zones.push(
+                control(name, Message::ChooseTimeZone(name.to_owned()), ready)
+                    .style(if selected {
+                        button::primary
+                    } else {
+                        button::text
+                    })
+                    .width(Length::Fill),
+            );
+        }
+        if visible == 0 {
+            zones = zones.push(
+                text("No time zones match your search.")
+                    .size(13)
+                    .style(muted_text),
+            );
+        }
+
+        let tz_panel = panel(
+            column![
+                row![
+                    text("Time zone").size(16),
+                    text(console.current_timezone().unwrap_or("Unknown"))
+                        .size(14)
+                        .style(muted_text),
+                    iced::widget::space::horizontal().width(Length::Fill),
+                    text_input("+05:30", &console.timezone_offset)
+                        .on_input(Message::TimeZoneOffset)
+                        .width(100),
+                    control(
+                        "Apply offset",
+                        Message::ApplyTimeZoneOffset,
+                        ready && valid_offset,
+                    )
+                    .style(button::secondary),
+                ]
+                .spacing(8)
+                .align_y(alignment::Vertical::Center),
+                row![
+                    text_input("Search IANA time zones", &console.timezone_search)
+                        .on_input(Message::TimeZoneSearch)
+                        .width(Length::Fill),
+                    control(
+                        "Apply zone",
+                        Message::ApplyTimeZone,
+                        ready && console.timezone_choice.is_some(),
+                    ),
+                ]
+                .spacing(8),
+                scrollable(zones).height(Length::Fill),
+            ]
+            .spacing(8)
+            .height(Length::Fill),
+        )
+        .height(Length::Fill);
+
+        column![clock_panel, bios_panel, tz_panel]
+            .spacing(10)
+            .height(Length::Fill)
+            .into()
+    }
+
+    // ---------- SD Card page (preserved from previous GUI) ----------
 
     fn card_page(&self) -> Element<'_, Message> {
         let ready = self.ready();
@@ -1813,7 +4683,7 @@ impl App {
                 control("Choose…", Message::BrowseTemplate, ready).style(button::secondary),
                 control(
                     "Save SD card",
-                    Message::RequestSave,
+                    Message::RequestSaveCard,
                     ready && self.template.is_some()
                 ),
             ]
@@ -1834,16 +4704,7 @@ impl App {
                         "Library loaded"
                     })
                     .size(12)
-                    .style(|theme| {
-                        let colors = Appearance::for_theme(theme);
-                        text::Style {
-                            color: Some(if self.dirty {
-                                colors.warning
-                            } else {
-                                colors.muted
-                            }),
-                        }
-                    }),
+                    .style(if self.dirty { warning_text } else { muted_text }),
                 ]
                 .spacing(4)
                 .width(Length::Fill),
@@ -1904,7 +4765,7 @@ impl App {
             ]
             .spacing(7),
             iced::widget::space::vertical().height(Length::Fill),
-            control("Remove game", Message::RequestRemove, ready)
+            control("Remove game", Message::RequestRemoveCardGame, ready)
                 .style(button::danger)
                 .width(Length::Fill),
         ]
@@ -1918,11 +4779,34 @@ impl App {
             return iced::widget::space::vertical().height(0).into();
         };
         let text_message = match confirmation {
-            Confirmation::Remove(index) => format!("Remove {} from the draft library?", self.card.as_ref().and_then(|card| card.games.get(*index)).map_or("this game", |game| &game.title)),
-            Confirmation::Save => "Write games and install DreamPilot at slot 01? Existing Redump GDIs will also be converted. Their verified replacements will take the place of the originals to conserve card space. Existing menu files and removed game folders will be kept in a recovery backup.".into(),
+            Confirmation::RemoveCardGame(index) => format!(
+                "Remove {} from the draft library?",
+                self.card
+                    .as_ref()
+                    .and_then(|card| card.games.get(*index))
+                    .map_or("this game", |game| &game.title)
+            ),
+            Confirmation::SaveCard => "Write games and install DreamPilot at slot 01? Existing Redump GDIs will also be converted. Their verified replacements will take the place of the originals to conserve card space. Existing menu files and removed game folders will be kept in a recovery backup.".into(),
             Confirmation::OpenCard => "Open another card and discard the current unsaved draft?".into(),
             Confirmation::Close(_) => "Close DreamPilot and discard the unsaved draft?".into(),
-            Confirmation::Launch(slot) => format!("Launch game in slot {slot:02}? The receiver will exit to the game."),
+            Confirmation::LaunchGame { slot, .. } => {
+                format!("Launch game in slot {slot:02}? The receiver will exit to the game.")
+            }
+            Confirmation::FormatVmu { slot, .. } => format!(
+                "Format VMU {slot}? This permanently erases all files on {slot} and initializes a clean 200-block Dreamcast filesystem."
+            ),
+            Confirmation::DeleteFiles { slot, files, all, .. } => {
+                if *all {
+                    format!("Permanently delete all {} file(s) from {slot}?", files.len())
+                } else if files.len() == 1 {
+                    format!("Permanently delete {} from {slot}?", files[0].display_name)
+                } else {
+                    format!("Permanently delete {} selected files from {slot}?", files.len())
+                }
+            }
+            Confirmation::ExitBios(_) => {
+                "Exit to the Dreamcast BIOS? Remote transfers and the GDEMU menu will stop until DreamPilot is started again.".into()
+            }
         };
         panel(
             row![
@@ -1943,9 +4827,54 @@ fn control(label: impl Into<String>, message: Message, enabled: bool) -> Button<
         .on_press_maybe(enabled.then_some(message))
 }
 
+fn context_menu_item(label: &'static str, message: Message) -> Element<'static, Message> {
+    button(text(label).size(13))
+        .padding([6, 12])
+        .width(Length::Fill)
+        .style(|theme, status| {
+            let colors = Appearance::for_theme(theme);
+            let palette = theme.extended_palette();
+            match status {
+                button::Status::Hovered | button::Status::Pressed => button::Style {
+                    background: Some(palette.primary.strong.color.into()),
+                    text_color: palette.primary.strong.text,
+                    border: border::rounded(4),
+                    ..button::Style::default()
+                },
+                _ => button::Style {
+                    background: None,
+                    text_color: colors.text,
+                    border: border::rounded(4),
+                    ..button::Style::default()
+                },
+            }
+        })
+        .on_press(message)
+        .into()
+}
+
+fn context_menu_card<'a>(items: Column<'a, Message>) -> Element<'a, Message> {
+    container(items.width(168))
+        .padding(4)
+        .style(|theme| {
+            let colors = Appearance::for_theme(theme);
+            container::Style {
+                background: Some(colors.panel.into()),
+                border: border::rounded(6).width(1).color(colors.panel_border),
+                shadow: Shadow {
+                    color: Color::from_rgba(0.0, 0.0, 0.0, 0.35),
+                    offset: Vector::new(0.0, 4.0),
+                    blur_radius: 12.0,
+                },
+                ..container::Style::default()
+            }
+        })
+        .into()
+}
+
 fn heading<'a>(title: &'a str, subtitle: &'a str) -> Element<'a, Message> {
     column![
-        text(title).size(30).font(Font {
+        text(title).size(28).font(Font {
             weight: iced::font::Weight::Semibold,
             ..Font::DEFAULT
         }),
@@ -1965,11 +4894,6 @@ fn panel<'a>(content: impl Into<Element<'a, Message>>) -> container::Container<'
                 .background(colors.panel)
                 .border(border::rounded(9).width(1).color(colors.panel_border))
         })
-}
-
-fn safe_filename(file: &DesktopFile) -> PathBuf {
-    // Preserve the CLI's filename policy, including Windows reserved names.
-    crate::files::default_output(&file.name)
 }
 
 #[cfg(test)]

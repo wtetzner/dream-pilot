@@ -7,7 +7,10 @@ mod games;
 mod gui;
 mod menu_image;
 mod serial;
+mod system;
 mod timezone;
+mod vmu_icon;
+mod vmu_ops;
 
 use clap::builder::{NonEmptyStringValueParser, OsStringValueParser, TypedValueParser};
 use clap::error::ErrorKind;
@@ -63,8 +66,70 @@ struct ConnectionOptions {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
 enum CheckpointSetting {
+    /// Keep the BIOS checkpoint in sync with the Dreamcast clock.
+    On,
+    /// Leave the BIOS clock checkpoint unchanged.
+    Off,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+enum ClockSyncSetting {
+    /// Synchronize the Dreamcast clock automatically using NTP.
+    Ntp,
+    /// Keep the Dreamcast clock in manual mode without NTP updates.
+    Manual,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+enum AudioSetting {
+    Stereo,
+    Mono,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+enum ToggleSetting {
     On,
     Off,
+}
+
+#[derive(Debug, Args)]
+struct DestConnectionOptions {
+    /// Destination Dreamcast IPv4 address or hostname for cross-console copy/move.
+    #[arg(long, value_name = "HOST", value_parser = NonEmptyStringValueParser::new())]
+    dest_host: Option<String>,
+
+    /// Destination USB serial device for cross-console copy/move.
+    #[arg(long, value_name = "DEVICE", value_parser = NonEmptyStringValueParser::new(),
+        conflicts_with_all = ["dest_host", "dest_port"])]
+    dest_serial: Option<String>,
+
+    /// Destination network port for cross-console copy/move.
+    #[arg(long, default_value_t = DEFAULT_PORT, value_parser = clap::value_parser!(u16).range(1..))]
+    dest_port: u16,
+}
+
+impl DestConnectionOptions {
+    fn endpoint(&self) -> Option<Endpoint> {
+        if let Some(host) = &self.dest_host {
+            return Some(Endpoint::Host(host.clone(), self.dest_port));
+        }
+        if let Some(path) = &self.dest_serial {
+            return Some(Endpoint::Serial {
+                path: path.clone(),
+                id: None,
+            });
+        }
+        None
+    }
+}
+
+#[derive(Debug, Subcommand)]
+enum SystemCommand {
+    /// Exit DreamPilot and return to the Dreamcast's built-in BIOS menu.
+    ExitBios {
+        #[command(flatten)]
+        connection: ConnectionOptions,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -124,9 +189,124 @@ enum Transfer {
         #[command(flatten)]
         connection: ConnectionOptions,
 
+        /// Show block capacity, copy protection, and modification timestamps.
+        #[arg(short, long)]
+        long: bool,
+
         /// VMU slot, A1 through D2. Omit for automatic selection.
         #[arg(value_parser = |slot: &str| Slot::parse(slot.as_bytes()))]
         slot: Option<Slot>,
+    },
+    /// Inspect a VMU file's VMS header, descriptions, and artwork metadata.
+    Inspect {
+        #[command(flatten)]
+        connection: ConnectionOptions,
+
+        /// Select the on-card filename to inspect. Omit to inspect the installed game.
+        #[arg(long, value_name = "NAME", value_parser = files::parse_text_name, conflicts_with = "name_hex")]
+        name: Option<[u8; files::NAME_SIZE]>,
+
+        /// Select a file by its 12-byte on-card filename in hexadecimal.
+        #[arg(long, value_name = "HEX", value_parser = files::parse_hex_name)]
+        name_hex: Option<[u8; files::NAME_SIZE]>,
+
+        /// VMU slot, A1 through D2. Omit for automatic selection.
+        #[arg(value_parser = |slot: &str| Slot::parse(slot.as_bytes()))]
+        slot: Option<Slot>,
+    },
+    /// Copy VMU files between slots on the same Dreamcast or across two Dreamcasts.
+    Copy {
+        #[command(flatten)]
+        connection: ConnectionOptions,
+
+        #[command(flatten)]
+        destination_connection: DestConnectionOptions,
+
+        /// Copy every file from the source VMU.
+        #[arg(long, conflicts_with_all = ["name", "name_hex"])]
+        all: bool,
+
+        /// Replace matching files on the destination VMU.
+        #[arg(long)]
+        replace: bool,
+
+        /// On-card filename(s) to copy. Repeat to select multiple files.
+        #[arg(long, value_name = "NAME", value_parser = files::parse_text_name)]
+        name: Vec<[u8; files::NAME_SIZE]>,
+
+        /// On-card filename(s) in 24-digit hexadecimal. Repeat to select multiple files.
+        #[arg(long, value_name = "HEX", value_parser = files::parse_hex_name)]
+        name_hex: Vec<[u8; files::NAME_SIZE]>,
+
+        /// Source VMU slot (A1 through D2).
+        #[arg(value_parser = |slot: &str| Slot::parse(slot.as_bytes()))]
+        source: Slot,
+
+        /// Destination VMU slot (A1 through D2).
+        #[arg(value_parser = |slot: &str| Slot::parse(slot.as_bytes()))]
+        destination: Slot,
+    },
+    /// Move VMU files between slots on the same Dreamcast or across two Dreamcasts.
+    Move {
+        #[command(flatten)]
+        connection: ConnectionOptions,
+
+        #[command(flatten)]
+        destination_connection: DestConnectionOptions,
+
+        /// Move every file from the source VMU.
+        #[arg(long, conflicts_with_all = ["name", "name_hex"])]
+        all: bool,
+
+        /// Replace matching files on the destination VMU.
+        #[arg(long)]
+        replace: bool,
+
+        /// On-card filename(s) to move. Repeat to select multiple files.
+        #[arg(long, value_name = "NAME", value_parser = files::parse_text_name)]
+        name: Vec<[u8; files::NAME_SIZE]>,
+
+        /// On-card filename(s) in 24-digit hexadecimal. Repeat to select multiple files.
+        #[arg(long, value_name = "HEX", value_parser = files::parse_hex_name)]
+        name_hex: Vec<[u8; files::NAME_SIZE]>,
+
+        /// Source VMU slot (A1 through D2).
+        #[arg(value_parser = |slot: &str| Slot::parse(slot.as_bytes()))]
+        source: Slot,
+
+        /// Destination VMU slot (A1 through D2).
+        #[arg(value_parser = |slot: &str| Slot::parse(slot.as_bytes()))]
+        destination: Slot,
+    },
+    /// Delete files from a VMU.
+    Delete {
+        #[command(flatten)]
+        connection: ConnectionOptions,
+
+        /// Delete every file from the VMU.
+        #[arg(long, conflicts_with_all = ["name", "name_hex"])]
+        all: bool,
+
+        /// On-card filename(s) to delete. Repeat to select multiple files.
+        #[arg(long, value_name = "NAME", value_parser = files::parse_text_name)]
+        name: Vec<[u8; files::NAME_SIZE]>,
+
+        /// On-card filename(s) in 24-digit hexadecimal. Repeat to select multiple files.
+        #[arg(long, value_name = "HEX", value_parser = files::parse_hex_name)]
+        name_hex: Vec<[u8; files::NAME_SIZE]>,
+
+        /// VMU slot (A1 through D2).
+        #[arg(value_parser = |slot: &str| Slot::parse(slot.as_bytes()))]
+        slot: Slot,
+    },
+    /// Format a connected VMU with a clean 200-block filesystem (erases all files).
+    Format {
+        #[command(flatten)]
+        connection: ConnectionOptions,
+
+        /// VMU slot (A1 through D2).
+        #[arg(value_parser = |slot: &str| Slot::parse(slot.as_bytes()))]
+        slot: Slot,
     },
     /// List and launch games on a GDEMU SD card.
     Games {
@@ -147,14 +327,109 @@ enum Transfer {
         #[arg(value_name = "ZONE", value_parser = timezone::parse_zone, allow_negative_numbers = true)]
         zone: Option<String>,
     },
-    /// View or change whether clock synchronization refreshes the BIOS clock checkpoint.
+    /// View or change whether DreamPilot updates the BIOS clock checkpoint.
     Checkpoint {
         #[command(flatten)]
         connection: ConnectionOptions,
 
-        /// Enable or disable checkpoint updates. Omit to show the current setting.
+        /// Checkpoint setting: on or off. Omit to show the current setting.
         #[arg(value_name = "SETTING")]
         setting: Option<CheckpointSetting>,
+    },
+    /// View or customize a VMU's icon and background color, or push a custom image icon.
+    Icon {
+        #[command(flatten)]
+        connection: ConnectionOptions,
+
+        /// List all 124 built-in BIOS icon shapes locally, without connecting to the receiver.
+        #[arg(
+            long,
+            conflicts_with_all = ["image", "lcd", "description", "mono_only", "invert_lcd", "shape", "color", "alpha", "clear_custom", "slot"]
+        )]
+        list_shapes: bool,
+
+        /// Convert an image (PNG, JPEG, GIF, BMP, PPM/PGM) or raw ICONDATA_VMS and install it as the VMU's custom icon.
+        #[arg(long, value_name = "IMAGE", conflicts_with = "clear_custom")]
+        image: Option<PathBuf>,
+
+        /// Optional separate image for the 32x32 monochrome VMU LCD icon (used with --image).
+        #[arg(long, value_name = "IMAGE", requires = "image")]
+        lcd: Option<PathBuf>,
+
+        /// Up to 16-character description stored inside ICONDATA_VMS (used with --image).
+        #[arg(long, value_name = "TEXT", requires = "image")]
+        description: Option<String>,
+
+        /// Store only the 1-block monochrome LCD icon in ICONDATA_VMS (omit the 16-color BIOS icon).
+        #[arg(long, requires = "image")]
+        mono_only: bool,
+
+        /// Invert black/white pixels on the generated monochrome VMU LCD icon.
+        #[arg(long, requires = "image")]
+        invert_lcd: bool,
+
+        /// Built-in BIOS icon shape (0-123 or name, e.g. 'cat' or 'heart').
+        #[arg(long, value_name = "SHAPE", value_parser = vmu_icon::parse_shape)]
+        shape: Option<u8>,
+
+        /// VMU card background color (#RRGGBB, #RRGGBBAA, preset name, or 'default').
+        #[arg(long, value_name = "COLOR", value_parser = vmu_icon::parse_color)]
+        color: Option<vmu_icon::ColorSpec>,
+
+        /// Opacity (0-255; 100-255 recommended) for a custom background color.
+        #[arg(long, value_name = "ALPHA")]
+        alpha: Option<u8>,
+
+        /// Remove ICONDATA_VMS from the VMU so the built-in BIOS icon shape is shown.
+        #[arg(long)]
+        clear_custom: bool,
+
+        /// VMU slot, A1 through D2. Omit for automatic selection.
+        #[arg(value_parser = |slot: &str| Slot::parse(slot.as_bytes()))]
+        slot: Option<Slot>,
+    },
+    /// View or configure the Dreamcast clock mode (NTP/manual) and manual date & time.
+    Clock {
+        #[command(flatten)]
+        connection: ConnectionOptions,
+
+        /// Set clock synchronization mode (ntp or manual).
+        #[arg(value_name = "MODE", conflicts_with_all = ["set", "now"])]
+        mode: Option<ClockSyncSetting>,
+
+        /// Set Dreamcast local date and time manually ("YYYY-MM-DD HH:MM"); switches to manual mode.
+        #[arg(long, value_name = "YYYY-MM-DD HH:MM", value_parser = system::LocalDateTime::parse,
+            conflicts_with = "now")]
+        set: Option<system::LocalDateTime>,
+
+        /// Set Dreamcast clock to this computer's current local time; switches to manual mode.
+        #[arg(long)]
+        now: bool,
+    },
+    /// View or change Dreamcast BIOS settings (language, audio, auto start) or exit to BIOS.
+    System {
+        #[command(flatten)]
+        connection: ConnectionOptions,
+
+        /// Set BIOS language (japanese, english, german, french, spanish, italian).
+        #[arg(long, value_name = "LANGUAGE", value_parser = system::BiosLanguage::parse)]
+        language: Option<system::BiosLanguage>,
+
+        /// Set BIOS audio output (stereo or mono).
+        #[arg(long, value_name = "MODE")]
+        audio: Option<AudioSetting>,
+
+        /// Set BIOS auto start (on or off).
+        #[arg(long, value_name = "STATE")]
+        autostart: Option<ToggleSetting>,
+
+        #[command(subcommand)]
+        command: Option<SystemCommand>,
+    },
+    /// Show the Dreamcast receiver's connection, GDEMU, clock, BIOS, and VMU status.
+    Status {
+        #[command(flatten)]
+        connection: ConnectionOptions,
     },
 }
 
@@ -166,10 +441,53 @@ impl Cli {
             }
             Transfer::Push { files, .. } => ("push", validate_unique_slots(files)),
             Transfer::Pull { files, .. } => ("pull", validate_unique_slots(files)),
+            Transfer::Copy {
+                all,
+                name,
+                name_hex,
+                source,
+                destination,
+                destination_connection,
+                ..
+            } => (
+                "copy",
+                validate_manage_args(
+                    *all,
+                    name,
+                    name_hex,
+                    Some((*source, *destination, destination_connection.endpoint().is_none())),
+                ),
+            ),
+            Transfer::Move {
+                all,
+                name,
+                name_hex,
+                source,
+                destination,
+                destination_connection,
+                ..
+            } => (
+                "move",
+                validate_manage_args(
+                    *all,
+                    name,
+                    name_hex,
+                    Some((*source, *destination, destination_connection.endpoint().is_none())),
+                ),
+            ),
+            Transfer::Delete {
+                all, name, name_hex, ..
+            } => ("delete", validate_manage_args(*all, name, name_hex, None)),
             Transfer::List { .. }
+            | Transfer::Inspect { .. }
+            | Transfer::Format { .. }
             | Transfer::Games { .. }
             | Transfer::Timezone { .. }
-            | Transfer::Checkpoint { .. } => {
+            | Transfer::Checkpoint { .. }
+            | Transfer::Icon { .. }
+            | Transfer::Clock { .. }
+            | Transfer::System { .. }
+            | Transfer::Status { .. } => {
                 return Ok(self.transfer);
             }
         };
@@ -183,6 +501,25 @@ impl Cli {
         })?;
         Ok(self.transfer)
     }
+}
+
+fn validate_manage_args(
+    all: bool,
+    names: &[[u8; files::NAME_SIZE]],
+    name_hex: &[[u8; files::NAME_SIZE]],
+    copy_move: Option<(Slot, Slot, bool)>,
+) -> Result<(), String> {
+    if !all && names.is_empty() && name_hex.is_empty() {
+        return Err("specify --all or at least one --name / --name-hex".into());
+    }
+    if let Some((src, dst, same_console)) = copy_move {
+        if same_console && src == dst {
+            return Err(format!(
+                "source and destination slots are both {src}; pick a different slot or pass --dest-host / --dest-serial"
+            ));
+        }
+    }
+    Ok(())
 }
 
 #[derive(Clone, Debug)]
@@ -221,7 +558,7 @@ impl FileTarget {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 struct Slot {
     controller: u8,
     number: u8,
@@ -626,9 +963,130 @@ fn execute(transfer: &Transfer) -> Result<ExitCode, String> {
                 Ok(())
             })
         }
-        Transfer::List { connection, slot } => {
-            let (connection, slot) = connect_to_slot(connection, *slot)?;
-            files::list(connection, slot, io::stdout().lock())?;
+        Transfer::List {
+            connection,
+            long,
+            slot,
+        } => {
+            if *long {
+                let mut receiver = connection::select(connection)?;
+                let slot = select_single_slot(&mut receiver, *slot)?;
+                let catalog = vmu_ops::list_rich_or_legacy(&mut receiver, slot)?;
+                let mut out = io::stdout().lock();
+                if let (Some(free), Some(total)) = (catalog.free_blocks, catalog.total_blocks) {
+                    writeln!(out, "{slot}: {free}/{total} blocks free ({} files)", catalog.files.len())
+                        .map_err(|error| error.to_string())?;
+                }
+                for file in &catalog.files {
+                    let prot = if file.protected { "PROT" } else { "COPY" };
+                    let modified = if file.modified.is_empty() {
+                        "-"
+                    } else {
+                        &file.modified
+                    };
+                    writeln!(
+                        out,
+                        "{}\t{}\t{}\t{}\t{}",
+                        file.kind_label(),
+                        file.blocks,
+                        prot,
+                        modified,
+                        file.display_name
+                    )
+                    .map_err(|error| error.to_string())?;
+                }
+            } else {
+                let (connection, slot) = connect_to_slot(connection, *slot)?;
+                files::list(connection, slot, io::stdout().lock())?;
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        Transfer::Inspect {
+            connection,
+            name,
+            name_hex,
+            slot,
+        } => {
+            let mut receiver = connection::select(connection)?;
+            let slot = select_single_slot(&mut receiver, *slot)?;
+            let details = vmu_ops::read_details(&mut receiver, slot, name.or(*name_hex))?;
+            print_file_details(slot, &details);
+            Ok(ExitCode::SUCCESS)
+        }
+        Transfer::Copy {
+            connection,
+            destination_connection,
+            all,
+            replace,
+            name,
+            name_hex,
+            source,
+            destination,
+        } => {
+            let mut names = name.clone();
+            names.extend_from_slice(name_hex);
+            run_copy_or_move(
+                connection,
+                destination_connection,
+                *source,
+                *destination,
+                *all,
+                *replace,
+                &names,
+                false,
+            )?;
+            Ok(ExitCode::SUCCESS)
+        }
+        Transfer::Move {
+            connection,
+            destination_connection,
+            all,
+            replace,
+            name,
+            name_hex,
+            source,
+            destination,
+        } => {
+            let mut names = name.clone();
+            names.extend_from_slice(name_hex);
+            run_copy_or_move(
+                connection,
+                destination_connection,
+                *source,
+                *destination,
+                *all,
+                *replace,
+                &names,
+                true,
+            )?;
+            Ok(ExitCode::SUCCESS)
+        }
+        Transfer::Delete {
+            connection,
+            all,
+            name,
+            name_hex,
+            slot,
+        } => {
+            let mut receiver = connection::select(connection)?;
+            let mut names = name.clone();
+            names.extend_from_slice(name_hex);
+            let message = vmu_ops::manage_same_console(
+                &mut receiver,
+                *slot,
+                None,
+                vmu_ops::ManageOp::Delete,
+                &names,
+                *all,
+                false,
+            )?;
+            println!("{message}");
+            Ok(ExitCode::SUCCESS)
+        }
+        Transfer::Format { connection, slot } => {
+            let mut receiver = connection::select(connection)?;
+            let message = vmu_ops::format_vmu(&mut receiver, *slot)?;
+            println!("{message}");
             Ok(ExitCode::SUCCESS)
         }
         Transfer::Games { command } => {
@@ -659,12 +1117,396 @@ fn execute(transfer: &Transfer) -> Result<ExitCode, String> {
             let mut receiver = connection::select(connection)?;
             let enabled = timezone::receiver_checkpoint(
                 &mut receiver,
-                setting.map(|value| value == CheckpointSetting::On),
+                setting.map(|value| matches!(value, CheckpointSetting::On)),
             )?;
             println!("{}", if enabled { "on" } else { "off" });
             Ok(ExitCode::SUCCESS)
         }
+        Transfer::Icon {
+            connection,
+            list_shapes,
+            image,
+            lcd,
+            description,
+            mono_only,
+            invert_lcd,
+            shape,
+            color,
+            alpha,
+            clear_custom,
+            slot,
+        } => {
+            if *list_shapes {
+                let mut output = io::stdout().lock();
+                for (index, name) in vmu_icon::BIOS_ICON_NAMES.iter().enumerate() {
+                    writeln!(output, "{index}\t{name}").map_err(|error| error.to_string())?;
+                }
+                return Ok(ExitCode::SUCCESS);
+            }
+            if matches!(color, Some(vmu_icon::ColorSpec::Default)) && alpha.is_some() {
+                return Err("--alpha cannot be used with --color default".into());
+            }
+
+            let icondata = if let Some(image_path) = image {
+                let lcd_image = match lcd {
+                    Some(path) => {
+                        Some(std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?)
+                    }
+                    None => None,
+                };
+                let options = vmu_icon::IconOptions {
+                    description: description.clone(),
+                    mono_only: *mono_only,
+                    invert_lcd: *invert_lcd,
+                    lcd_image,
+                };
+                Some(vmu_icon::load_icon_file(image_path, &options)?)
+            } else {
+                None
+            };
+
+            let mut receiver = connection::select(connection)?;
+            let slot = match *slot {
+                Some(slot) => slot,
+                None => {
+                    let slots = query_slots(
+                        &mut receiver,
+                        "Boot the updated transfer image or specify a VMU slot.",
+                    )?;
+                    let chosen = pick(&slots, &VMU)?;
+                    eprintln!("Using VMU in slot {chosen}");
+                    chosen
+                }
+            };
+
+            if let Some(ref bytes) = icondata {
+                let message = vmu_icon::push_custom_icon(&mut receiver, slot, bytes)?;
+                println!("{message}");
+            }
+
+            let want_appearance_update =
+                shape.is_some() || color.is_some() || alpha.is_some() || *clear_custom;
+            if want_appearance_update {
+                let mut app = vmu_icon::query_appearance(&mut receiver, slot)?;
+                if let Some(s) = *shape {
+                    app.icon_shape = s;
+                }
+                if let Some(spec) = *color {
+                    match spec {
+                        vmu_icon::ColorSpec::Default => {
+                            app.use_custom_color = false;
+                            app.red = 0;
+                            app.green = 0;
+                            app.blue = 0;
+                            app.alpha = 0;
+                        }
+                        vmu_icon::ColorSpec::Rgba(r, g, b, parsed_alpha) => {
+                            app.use_custom_color = true;
+                            app.red = r;
+                            app.green = g;
+                            app.blue = b;
+                            app.alpha = alpha
+                                .or(parsed_alpha)
+                                .unwrap_or(vmu_icon::DEFAULT_ALPHA);
+                        }
+                    }
+                } else if let Some(a) = *alpha {
+                    if !app.use_custom_color {
+                        return Err(
+                            "VMU uses the default color; specify --color with --alpha".into(),
+                        );
+                    }
+                    app.alpha = a;
+                }
+                let updated = vmu_icon::set_appearance(&mut receiver, slot, &app, *clear_custom)?;
+                print_appearance(slot, &updated);
+            } else if icondata.is_none() {
+                let app = vmu_icon::query_appearance(&mut receiver, slot)?;
+                print_appearance(slot, &app);
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        Transfer::Clock {
+            connection,
+            mode,
+            set,
+            now,
+        } => {
+            let mut receiver = connection::select(connection)?;
+            let state = if *now {
+                let local = system::LocalDateTime::host_local_now()?;
+                system::set_manual_clock(&mut receiver, local)?
+            } else if let Some(dt) = *set {
+                system::set_manual_clock(&mut receiver, dt)?
+            } else if let Some(mode) = *mode {
+                system::set_ntp(&mut receiver, mode == ClockSyncSetting::Ntp)?
+            } else {
+                system::query(&mut receiver)?
+            };
+            print_clock_state(&state);
+            Ok(ExitCode::SUCCESS)
+        }
+        Transfer::System {
+            connection,
+            language,
+            audio,
+            autostart,
+            command,
+        } => {
+            if let Some(SystemCommand::ExitBios {
+                connection: sub_conn,
+            }) = command
+            {
+                let conn = if sub_conn.host.is_some()
+                    || sub_conn.serial.is_some()
+                    || sub_conn.port != DEFAULT_PORT
+                {
+                    sub_conn
+                } else {
+                    connection
+                };
+                let mut receiver = connection::select(conn)?;
+                let message = system::exit_bios(&mut receiver)?;
+                println!("{message}");
+                return Ok(ExitCode::SUCCESS);
+            }
+            let mut receiver = connection::select(connection)?;
+            let mut state = None;
+            if let Some(lang) = *language {
+                state = Some(system::set_language(&mut receiver, lang)?);
+            }
+            if let Some(aud) = *audio {
+                state = Some(system::set_audio(&mut receiver, aud == AudioSetting::Stereo)?);
+            }
+            if let Some(auto) = *autostart {
+                state = Some(system::set_autostart(
+                    &mut receiver,
+                    auto == ToggleSetting::On,
+                )?);
+            }
+            let state = match state {
+                Some(s) => s,
+                None => system::query(&mut receiver)?,
+            };
+            print_bios_state(&state);
+            Ok(ExitCode::SUCCESS)
+        }
+        Transfer::Status { connection } => {
+            let mut receiver = connection::select(connection)?;
+            let state = system::query(&mut receiver)?;
+            let slots = vmu_ops::query_slots_info(&mut receiver, false).ok();
+            print_full_status(&receiver, &state, slots.as_ref());
+            Ok(ExitCode::SUCCESS)
+        }
     }
+}
+
+fn select_single_slot(receiver: &mut Endpoint, slot: Option<Slot>) -> Result<Slot, String> {
+    if let Some(slot) = slot {
+        return Ok(slot);
+    }
+    let slots = query_slots(
+        receiver,
+        "Boot the updated transfer image or specify a VMU slot.",
+    )?;
+    let chosen = pick(&slots, &VMU)?;
+    eprintln!("Using VMU in slot {chosen}");
+    Ok(chosen)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_copy_or_move(
+    connection: &ConnectionOptions,
+    dest_connection: &DestConnectionOptions,
+    source: Slot,
+    destination: Slot,
+    all: bool,
+    replace: bool,
+    names: &[[u8; files::NAME_SIZE]],
+    move_files: bool,
+) -> Result<(), String> {
+    let mut src_receiver = connection::select(connection)?;
+    if let Some(mut dst_receiver) = dest_connection.endpoint() {
+        let catalog = vmu_ops::list_rich_or_legacy(&mut src_receiver, source)?;
+        let selected: Vec<vmu_ops::RichFile> = if all {
+            if catalog.files.is_empty() {
+                return Err(format!("{source}: VMU has no files."));
+            }
+            catalog.files
+        } else {
+            let mut out = Vec::with_capacity(names.len());
+            for wanted in names {
+                let wanted_label = files::list_name(wanted);
+                let found = catalog
+                    .files
+                    .iter()
+                    .find(|f| f.raw_name == *wanted)
+                    .or_else(|| catalog.files.iter().find(|f| f.display_name == wanted_label))
+                    .ok_or_else(|| format!("{wanted_label}: file not found on {source}"))?;
+                out.push(found.clone());
+            }
+            out
+        };
+        let message = vmu_ops::transfer_cross_console(
+            &mut src_receiver,
+            source,
+            &mut dst_receiver,
+            destination,
+            &selected,
+            move_files,
+            replace,
+        )?;
+        println!("{message}");
+    } else {
+        let op = if move_files {
+            vmu_ops::ManageOp::Move
+        } else {
+            vmu_ops::ManageOp::Copy
+        };
+        let message = vmu_ops::manage_same_console(
+            &mut src_receiver,
+            source,
+            Some(destination),
+            op,
+            names,
+            all,
+            replace,
+        )?;
+        println!("{message}");
+    }
+    Ok(())
+}
+
+fn print_file_details(slot: Slot, details: &vmu_ops::FileDetails) {
+    println!("Slot: {slot}");
+    println!("File: {}", details.file.display_name);
+    println!("Type: {} ({} blocks)", details.file.kind_label(), details.file.blocks);
+    println!(
+        "Copy protection: {}",
+        if details.file.protected { "Protected" } else { "Copyable" }
+    );
+    if !details.file.modified.is_empty() {
+        println!("Modified: {}", details.file.modified);
+    }
+    if details.kind == vmu_ops::DetailsKind::IconData && !details.short_description.is_empty() {
+        println!("Description: {}", details.short_description);
+        println!("Format: ICONDATA_VMS");
+    } else if details.has_header {
+        println!("Short description: {}", details.short_description);
+        println!("Long description: {}", details.long_description);
+        println!("Application: {}", details.application);
+        println!("Header offset: {} block(s)", details.header_offset);
+        println!(
+            "Icons: {} frame(s) (speed {})",
+            details.icon_count, details.icon_anim_speed
+        );
+        let eye = match details.eyecatch_type {
+            0 => "None",
+            1 => "16-bit ARGB4444 (72x56)",
+            2 => "256-color paletted (72x56)",
+            3 => "16-color paletted (72x56)",
+            _ => "Unknown",
+        };
+        println!("Eyecatch: {eye}");
+        println!("CRC: 0x{:04X}", details.crc);
+        println!("Data length: {} bytes", details.data_length);
+        if details.artwork_truncated {
+            println!("Note: VMS artwork is truncated or invalid.");
+        }
+    } else {
+        println!("VMS header: None");
+    }
+}
+
+fn print_clock_state(state: &system::SystemState) {
+    println!("Clock sync: {}", state.clock_status);
+    println!(
+        "Date & time: {}",
+        state
+            .local_time
+            .map_or_else(|| "Unknown".into(), |dt| dt.to_string())
+    );
+    println!("Time zone: {}", state.timezone);
+    println!("BIOS checkpoint: {}", state.checkpoint_summary());
+}
+
+fn print_bios_state(state: &system::SystemState) {
+    if state.bios_available {
+        println!("Language: {}", state.language);
+        println!("Audio output: {}", if state.stereo { "Stereo" } else { "Mono" });
+        println!("Auto start: {}", if state.autostart { "On" } else { "Off" });
+    } else {
+        println!("BIOS settings: Unavailable");
+    }
+}
+
+fn print_full_status(
+    endpoint: &Endpoint,
+    state: &system::SystemState,
+    slots: Option<&[vmu_ops::SlotInfo; MAX_VMUS]>,
+) {
+    println!("Console: {endpoint}");
+    println!(
+        "Network: {} ({})",
+        state.network,
+        if let Some(ip) = &state.ip {
+            if state.net_ready {
+                format!("Ready, {ip}")
+            } else {
+                format!("Connecting, {ip}")
+            }
+        } else if state.waiting_dial {
+            "Ready to dial DreamPi".into()
+        } else {
+            "Unavailable".into()
+        }
+    );
+    println!("Serial: {}", state.serial);
+    println!(
+        "GDEMU: {}",
+        if state.gdemu { "Detected" } else { "Not detected" }
+    );
+    print_clock_state(state);
+    print_bios_state(state);
+    if let Some(slots) = slots {
+        println!("VMUs:");
+        for info in slots {
+            let summary = match info.presence {
+                vmu_ops::SlotPresence::NoController => "No controller".into(),
+                vmu_ops::SlotPresence::Empty => "Empty".into(),
+                vmu_ops::SlotPresence::Ready if !info.readable => "Unformatted / unreadable".into(),
+                vmu_ops::SlotPresence::Ready => {
+                    let cap = if info.capacity_known {
+                        format!("{}/{} blocks free", info.free_blocks, info.total_blocks)
+                    } else {
+                        "Ready".into()
+                    };
+                    if !info.game_title.is_empty() {
+                        format!("{cap} — {}", info.game_title)
+                    } else if !info.game_name.is_empty() {
+                        format!("{cap} — {}", info.game_name)
+                    } else {
+                        cap
+                    }
+                }
+            };
+            println!("  {}: {summary}", info.slot);
+        }
+    }
+}
+
+fn print_appearance(slot: Slot, app: &vmu_icon::VmuAppearance) {
+    println!("Slot: {slot}");
+    println!("Built-in icon: #{} ({})", app.icon_shape, app.shape_name());
+    println!("Background color: {}", app.color_summary());
+    println!(
+        "Custom icon: {}",
+        if app.has_icondata {
+            "ICONDATA_VMS (overrides built-in icon)"
+        } else {
+            "None"
+        }
+    );
 }
 
 fn main() -> ExitCode {
@@ -712,9 +1554,18 @@ mod tests {
             "push",
             "pull",
             "list",
+            "inspect",
+            "copy",
+            "move",
+            "delete",
+            "format",
             "games",
             "timezone",
             "checkpoint",
+            "icon",
+            "clock",
+            "system",
+            "status",
         ] {
             assert!(help.contains(fragment), "{help}");
         }
@@ -722,9 +1573,18 @@ mod tests {
         for (command, argument, option) in [
             ("push", "<FILE.vms[:SLOT]>...", "--no-replace"),
             ("pull", "[OUTPUT.vms[:SLOT]]...", "--name-hex"),
-            ("list", "[SLOT]", "--port"),
+            ("list", "[SLOT]", "--long"),
+            ("inspect", "[SLOT]", "--name-hex"),
+            ("copy", "<SOURCE> <DESTINATION>", "--dest-host"),
+            ("move", "<SOURCE> <DESTINATION>", "--replace"),
+            ("delete", "<SLOT>", "--all"),
+            ("format", "<SLOT>", "--port"),
             ("timezone", "[ZONE]", "--list"),
-            ("checkpoint", "[SETTING]", "on, off"),
+            ("checkpoint", "[SETTING]", "- on:"),
+            ("icon", "[SLOT]", "--list-shapes"),
+            ("clock", "[MODE]", "--now"),
+            ("system", "exit-bios", "--autostart"),
+            ("status", "--port", "--host"),
         ] {
             let help = parse(&[command, "--help"]).unwrap_err();
             assert_eq!(help.kind(), ErrorKind::DisplayHelp);
@@ -812,7 +1672,103 @@ mod tests {
             assert_eq!(connection.host.as_deref(), Some("dc.local"));
             assert_eq!(setting, Some(expected));
         }
+        assert!(parse(&["checkpoint", "skip"]).is_err());
         assert!(parse(&["checkpoint", "yes"]).is_err());
+    }
+
+    #[test]
+    fn parses_vmu_manage_clock_and_system_options() {
+        assert!(parse(&["copy", "A1", "B1"]).is_err()); // needs --all or --name
+        assert!(parse(&["copy", "A1", "A1", "--all"]).is_err()); // same slot on same console
+        assert!(matches!(
+            parse(&["copy", "A1", "A1", "--all", "--dest-host", "dc2.local"]).unwrap(),
+            Transfer::Copy { all: true, .. }
+        ));
+        assert!(matches!(
+            parse(&["move", "A1", "B2", "--name", "SONIC", "--replace"]).unwrap(),
+            Transfer::Move { replace: true, .. }
+        ));
+        assert!(matches!(
+            parse(&["delete", "A1", "--name", "SONIC", "--name", "CHAO"]).unwrap(),
+            Transfer::Delete { name, .. } if name.len() == 2
+        ));
+        assert!(matches!(
+            parse(&["format", "B1"]).unwrap(),
+            Transfer::Format { slot, .. } if slot == Slot { controller: 1, number: 1 }
+        ));
+        assert!(matches!(
+            parse(&["inspect", "--name", "ICONDATA_VMS", "A1"]).unwrap(),
+            Transfer::Inspect { name: Some(_), slot: Some(_), .. }
+        ));
+        assert!(matches!(
+            parse(&["clock", "ntp"]).unwrap(),
+            Transfer::Clock { mode: Some(ClockSyncSetting::Ntp), .. }
+        ));
+        assert!(matches!(
+            parse(&["clock", "--set", "2026-12-23 14:45"]).unwrap(),
+            Transfer::Clock { set: Some(_), .. }
+        ));
+        assert!(matches!(
+            parse(&["clock", "--now"]).unwrap(),
+            Transfer::Clock { now: true, .. }
+        ));
+        assert!(parse(&["clock", "manual", "--now"]).is_err());
+        assert!(matches!(
+            parse(&["system", "--language", "japanese", "--audio", "mono", "--autostart", "off"]).unwrap(),
+            Transfer::System {
+                language: Some(system::BiosLanguage::Japanese),
+                audio: Some(AudioSetting::Mono),
+                autostart: Some(ToggleSetting::Off),
+                ..
+            }
+        ));
+        assert!(matches!(
+            parse(&["system", "exit-bios", "--host", "dc.local"]).unwrap(),
+            Transfer::System { command: Some(SystemCommand::ExitBios { .. }), .. }
+        ));
+        assert!(matches!(
+            parse(&["status", "--host", "dc.local"]).unwrap(),
+            Transfer::Status { .. }
+        ));
+    }
+
+    #[test]
+    fn parses_icon_options() {
+        assert!(matches!(
+            parse(&["icon", "--list-shapes"]).unwrap(),
+            Transfer::Icon { list_shapes: true, .. }
+        ));
+        let Transfer::Icon {
+            image,
+            shape,
+            color,
+            alpha,
+            slot,
+            ..
+        } = parse(&[
+            "icon",
+            "--image",
+            "logo.png",
+            "--shape",
+            "cat",
+            "--color",
+            "#1e90ff",
+            "--alpha",
+            "200",
+            "B2",
+        ])
+        .unwrap()
+        else {
+            panic!("expected icon");
+        };
+        assert_eq!(image.as_deref(), Some(Path::new("logo.png")));
+        assert_eq!(shape, Some(11));
+        assert_eq!(color, Some(vmu_icon::ColorSpec::Rgba(0x1e, 0x90, 0xff, None)));
+        assert_eq!(alpha, Some(200));
+        assert_eq!(slot, Some(Slot { controller: 1, number: 2 }));
+        assert!(parse(&["icon", "--image", "a.png", "--clear-custom"]).is_err());
+        assert!(parse(&["icon", "--invert-lcd"]).is_err());
+        assert!(parse(&["icon", "--list-shapes", "A1"]).is_err());
     }
 
     #[test]

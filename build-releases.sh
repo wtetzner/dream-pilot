@@ -32,6 +32,7 @@ copy_client_dependency_notices() {
     "$cargo_command" metadata --manifest-path client/Cargo.toml --format-version 1 \
         --locked --filter-platform "$1" > "$metadata"
     "${PYTHON:-python3}" - "$metadata" "$package/notices" "$root/client/notices" <<'PY'
+import hashlib
 import json
 from pathlib import Path
 from shutil import copyfile
@@ -40,9 +41,11 @@ import sys
 metadata = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
 destination = Path(sys.argv[2])
 fallback_directory = Path(sys.argv[3])
-resolved = {node["id"] for node in metadata["resolve"]["nodes"]}
-dependencies = resolved.difference(metadata["workspace_members"])
+resolved_nodes = {node["id"]: node for node in metadata["resolve"]["nodes"]}
+dependencies = set(resolved_nodes).difference(metadata["workspace_members"])
 notice_prefixes = ("LICENSE", "LICENCE", "COPYING", "COPYRIGHT", "NOTICE")
+ignored_notice_dirs = {"tests", "benches", "examples"}
+cantarell_sha256 = "d15f25bcdaba2e25f54c32d4e29e68fedeb1b7a1d8fbc83f7c4475916e93b55f"
 
 # Some workspace crates omit the repository-level license when published.
 # Pin external notice copies to the exact revisions that were checked.
@@ -108,28 +111,77 @@ for crate in metadata["packages"]:
     if crate["id"] not in dependencies:
         continue
     source = Path(crate["manifest_path"]).parent
-    notices = {
-        path for path in source.iterdir()
-        if path.is_file() and path.name.upper().startswith(notice_prefixes)
-    }
+    features = set(resolved_nodes[crate["id"]].get("features", ()))
+    notices = {}
+    for path in source.rglob("*"):
+        if not path.is_file() or path.suffix == ".rs":
+            continue
+        rel = path.relative_to(source)
+        if len(rel.parts) > 1 and rel.parts[0] in ignored_notice_dirs:
+            continue
+        if path.name.upper().startswith(notice_prefixes):
+            notices[rel] = path
     if crate["license_file"]:
-        notices.add(source / crate["license_file"])
-    provenance = None
+        rel = Path(crate["license_file"])
+        notices[rel] = source / rel
+    provenance_lines = []
     if not notices:
-        notices, provenance = missing_notice(crate, source)
-    folder = destination / f"{crate['name']}-{crate['version']}"
-    folder.mkdir(exist_ok=True)
-    for notice in sorted(notices):
-        copyfile(notice, folder / notice.name)
-    if provenance is not None:
-        (folder / "SOURCE.txt").write_text(provenance + "\n", encoding="utf-8")
+        fallback_notices, provenance = missing_notice(crate, source)
+        for path in fallback_notices:
+            notices[Path(path.name)] = path
+        if provenance is not None:
+            provenance_lines.append(provenance)
+    if crate["name"] == "self_cell" and crate["license"] == "Apache-2.0 OR GPL-2.0-only":
+        notices.pop(Path("LICENSE-GPLv2"), None)
+        if Path("LICENSE-APACHE") not in notices:
+            raise SystemExit(f"Expected LICENSE-APACHE for self_cell {crate['version']}")
+        provenance_lines.append("DreamPilot uses self_cell under the Apache-2.0 license option.")
+    if crate["name"] == "unescaper" and crate["license"] == "MIT OR GPL-3.0-only":
+        notices.pop(Path("LICENSE-GPL3"), None)
+        if Path("LICENSE-MIT") not in notices:
+            raise SystemExit(f"Expected LICENSE-MIT for unescaper {crate['version']}")
+        provenance_lines.append("DreamPilot uses unescaper under the MIT license option.")
+    if crate["name"] == "iced_graphics" and (source / "fonts/Iced-Icons.ttf").is_file():
+        provenance_lines.append(
+            "Bundles fonts/Iced-Icons.ttf (Copyright (C) 2020 by original authors @ fontello.com)."
+        )
+    if crate["name"] == "sctk-adwaita" and "ab_glyph" in features:
+        font = source / "src/title/Cantarell-Regular.ttf"
+        if not font.is_file():
+            raise SystemExit(f"Expected Cantarell-Regular.ttf in sctk-adwaita {crate['version']}")
+        digest = hashlib.sha256(font.read_bytes()).hexdigest()
+        if digest != cantarell_sha256:
+            raise SystemExit(
+                f"Cantarell-Regular.ttf SHA-256 mismatch in sctk-adwaita {crate['version']}: {digest}"
+            )
+        notices[Path("CANTARELL-OFL.txt")] = fallback_directory / "cantarell/OFL.txt"
+    if crate["name"] == "wayland-protocols-plasma":
+        version = crate["version"]
+        if Path("plasma-wayland-protocols/COPYING.LIB") not in notices:
+            raise SystemExit(
+                f"Expected plasma-wayland-protocols/COPYING.LIB in wayland-protocols-plasma {version}"
+            )
+        provenance_lines.append(
+            f"wayland-protocols-plasma {version} is MIT-licensed and generates bindings from KDE's\n"
+            "plasma-wayland-protocols XML definitions, including blur.xml\n"
+            "(Copyright 2015 Martin Gräßlin, Marco Martin; SPDX-License-Identifier: LGPL-2.1-or-later;\n"
+            "see plasma-wayland-protocols/COPYING.LIB).\n"
+            f"Source: https://static.crates.io/crates/wayland-protocols-plasma/wayland-protocols-plasma-{version}.crate"
+        )
     if crate["name"] == "serialport":
         version = crate["version"]
-        (folder / "SOURCE.txt").write_text(
+        provenance_lines.append(
             f"serialport {version} is covered by the Mozilla Public License 2.0.\n"
-            f"Source: https://static.crates.io/crates/serialport/serialport-{version}.crate\n",
-            encoding="utf-8",
+            f"Source: https://static.crates.io/crates/serialport/serialport-{version}.crate"
         )
+    folder = destination / f"{crate['name']}-{crate['version']}"
+    folder.mkdir(exist_ok=True)
+    for rel, notice in sorted(notices.items()):
+        target = folder / rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        copyfile(notice, target)
+    if provenance_lines:
+        (folder / "SOURCE.txt").write_text("\n".join(provenance_lines) + "\n", encoding="utf-8")
 PY
 }
 
@@ -188,7 +240,8 @@ copy_dreamcast_notices() {
     cp kos/doc/license/LICENSE.KOS "$notices/KallistiOS.txt"
     cp kos/doc/license/LICENSE.BSD "$notices/KallistiOS-BSD.txt"
     cp kos/AUTHORS "$notices/KallistiOS-authors.txt"
-    cp receiver_font.LICENSE "$notices/receiver-font.txt"
+    cp kos/utils/makeip/LICENSE "$notices/KallistiOS-makeip.txt"
+    cp dreamcast/src/receiver_font.LICENSE "$notices/receiver-font.txt"
     cp "${boot_notices[0]}" "$notices/mkdcdisc.txt"
     newlib_root=$(basename "${newlib_archives[0]}" .tar.gz)
     gcc_root=$(basename "${gcc_archives[0]}" .tar.xz)
@@ -250,8 +303,8 @@ case "$platform" in
             "$target_dir/x86_64-apple-darwin/release/dream-pilot"
         lipo "$package/dream-pilot" -verify_arch arm64 x86_64
         chmod +x "$package/dream-pilot"
-        bash tools/macos_bundle.sh "$package/DreamPilot.app" "$package/dream-pilot" "$package/disc.cdi"
         copy_rust_notice
+        bash tools/macos_bundle.sh "$package/DreamPilot.app" "$package/dream-pilot" "$package/disc.cdi" "$package/notices"
         ;;
     linux)
         # Iced uses the host's windowing libraries, which require a dynamic

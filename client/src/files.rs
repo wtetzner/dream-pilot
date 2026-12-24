@@ -54,7 +54,7 @@ fn name_bytes(name: &Filename) -> &[u8] {
     &content[..length]
 }
 
-fn list_name(name: &Filename) -> String {
+pub(super) fn list_name(name: &Filename) -> String {
     let content = name_bytes(name);
     if content.iter().all(|byte| (b' '..=b'~').contains(byte)) {
         return String::from_utf8_lossy(content).into_owned();
@@ -185,18 +185,27 @@ fn save_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
-pub(super) fn read(
+pub(super) fn read_bytes(
     connection: Link,
     slot: Slot,
     name: Option<Filename>,
-    output: Option<&Path>,
-) -> Result<PathBuf, String> {
+) -> Result<(Vec<u8>, Filename), String> {
     let input = send_request(connection, &read_request(slot, name))?;
     let (payload, filename) = read_payload(input, MAX_FILE_SIZE, true)?;
     if payload.is_empty() || payload.len() % BLOCK_SIZE != 0 {
         return Err("Dreamcast returned an invalid VMS length".into());
     }
     let filename = filename.ok_or("Dreamcast returned no filename")?;
+    Ok((payload, filename))
+}
+
+pub(super) fn read(
+    connection: Link,
+    slot: Slot,
+    name: Option<Filename>,
+    output: Option<&Path>,
+) -> Result<PathBuf, String> {
+    let (payload, filename) = read_bytes(connection, slot, name)?;
     let destination = output
         .map(Path::to_path_buf)
         .unwrap_or_else(|| default_output(&filename));
