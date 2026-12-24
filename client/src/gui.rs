@@ -696,7 +696,7 @@ impl App {
                 return iced::window::close(id);
             }
             #[cfg(target_os = "windows")]
-            Message::WindowOpened(id) => return app_icon::set_window_icon(id),
+            Message::WindowOpened(id) => return app_icon::set_taskbar_icon(id).discard(),
             Message::AnimTick => {
                 self.anim_ticks = self.anim_ticks.wrapping_add(1);
             }
