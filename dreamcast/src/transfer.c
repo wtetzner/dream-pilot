@@ -9,6 +9,7 @@
 #include <dc/fs_dcload.h>
 #include <dc/maple.h>
 #include <dc/maple/controller.h>
+#include <dc/maple/keyboard.h>
 #include <dc/modem/modem.h>
 #include <dc/scif.h>
 #include <dc/syscalls.h>
@@ -41,8 +42,11 @@ enum {
     PROTOCOL_VERSION = 2,
     DISCOVERY_TAG_SIZE = 8,
     DISCOVERY_SIZE = DISCOVERY_TAG_SIZE + 8,
+    DISCOVERY_V4_HINT_SIZE = DISCOVERY_SIZE + 4,
     RECEIVER_ID_SIZE = 8,
     DISCOVERY_REPLY_SIZE = DISCOVERY_SIZE + RECEIVER_ID_SIZE,
+    DISCOVERY_V4_HEADER_SIZE = DISCOVERY_REPLY_SIZE + 8 + 2,
+    DISCOVERY_V4_MAX_SIZE = DISCOVERY_V4_HEADER_SIZE + RECEIVER_NAME_MAX + RECEIVER_HOSTNAME_MAX,
     SERIAL_BAUD = 57600,
     SERIAL_FRAME_SIZE = 512,
     SERIAL_FINAL = 0x8000,
@@ -89,6 +93,7 @@ static bool launch_pending;
 static bool exiting_to_bios, exit_bios_pending;
 static bool local_vmu_pending, local_vmu_finished;
 static bool g_ethernet, g_modem, g_waiting_to_dial, g_serial;
+static char observed_lan_ip[16];
 static struct receiver_system_settings system_settings;
 static enum receiver_settings_status system_settings_status = RECEIVER_SETTINGS_MISSING;
 static bool system_settings_available;
@@ -106,6 +111,11 @@ static struct {
 } local_vmu;
 static char last_status[128] = "Starting receiver";
 static uint8_t receiver_id[RECEIVER_ID_SIZE];
+static uint64_t console_id;
+static char console_id_hex[17];
+static char console_name[RECEIVER_NAME_MAX + 1];
+static char console_hostname[RECEIVER_HOSTNAME_MAX + 1];
+static char ethernet_mac[18];
 
 struct serial_stream {
     uint8_t frame[SERIAL_FRAME_SIZE + 6];
@@ -123,10 +133,29 @@ struct connection {
 
 static void init_receiver_id(void) {
     const netif_t *ethernet = LIST_FIRST(net_get_if_list());
-    uint64_t id = syscall_sysinfo_id() ^ (uint64_t)time(NULL) ^ timer_ns_gettime64();
+    uint64_t raw_cid = syscall_sysinfo_id();
+    if(raw_cid != 0 && raw_cid != UINT64_MAX) {
+        console_id = raw_cid;
+        snprintf(console_id_hex, sizeof(console_id_hex), "%08X%08X",
+                 (unsigned)(raw_cid >> 32), (unsigned)raw_cid);
+    } else {
+        console_id = 0;
+        console_id_hex[0] = '\0';
+    }
+    uint64_t id = raw_cid ^ (uint64_t)time(NULL) ^ timer_ns_gettime64();
+    ethernet_mac[0] = '\0';
     if(ethernet) {
-        for(size_t i = 0; i < sizeof(ethernet->mac_addr); ++i)
+        bool non_zero = false;
+        for(size_t i = 0; i < sizeof(ethernet->mac_addr); ++i) {
             id ^= (uint64_t)ethernet->mac_addr[i] << (8 * i);
+            if(ethernet->mac_addr[i] != 0)
+                non_zero = true;
+        }
+        if(non_zero)
+            snprintf(ethernet_mac, sizeof(ethernet_mac), "%02X:%02X:%02X:%02X:%02X:%02X",
+                     (unsigned)ethernet->mac_addr[0], (unsigned)ethernet->mac_addr[1],
+                     (unsigned)ethernet->mac_addr[2], (unsigned)ethernet->mac_addr[3],
+                     (unsigned)ethernet->mac_addr[4], (unsigned)ethernet->mac_addr[5]);
     }
     for(size_t i = 0; i < sizeof(receiver_id); ++i)
         receiver_id[i] = (uint8_t)(id >> (8 * (sizeof(receiver_id) - 1 - i)));
@@ -346,7 +375,8 @@ static bool reply(struct connection *connection, bool ok, const char *message) {
     char line[384];
     size_t size = (size_t)snprintf(line, sizeof(line), "%s %.370s\n",
                                    ok ? "OK" : "ERR", message);
-    return send_exact(connection, line, size, timer_ms_gettime64() + REPLY_MS, true);
+    unsigned timeout_ms = connection->transfer_ms == TRANSFER_MS ? REPLY_MS : 15000u;
+    return send_exact(connection, line, size, timer_ms_gettime64() + timeout_ms, true);
 }
 
 static void send_binary_reply(struct connection *connection, const uint8_t *payload,
@@ -747,6 +777,81 @@ static void apply_system_settings(const struct receiver_system_settings *next, c
     mutex_unlock(&io_lock);
 }
 
+static bool save_console_name_io(const char *name, char *message, size_t message_size) {
+    if(!receiver_settings_valid_name(name)) {
+        snprintf(message, message_size, "Invalid console name (max 32 printable ASCII characters).");
+        set_status(message);
+        return false;
+    }
+    enum receiver_settings_status result = receiver_settings_save_name(name);
+    if(result == RECEIVER_SETTINGS_OK) {
+        mutex_lock(&settings_lock);
+        snprintf(console_name, sizeof(console_name), "%s", name);
+        mutex_unlock(&settings_lock);
+        if(name[0])
+            snprintf(message, message_size, "Console name set to %s.", name);
+        else
+            snprintf(message, message_size, "Console name cleared.");
+        set_status(message);
+        return true;
+    }
+    snprintf(message, message_size, "Could not save console name. %s",
+             receiver_settings_name_error(result));
+    set_status(message);
+    return false;
+}
+
+static void apply_console_name(const char *name) {
+    char message[128];
+    mutex_lock(&request_lock);
+    bool busy = launch_slot != 0 || local_vmu_pending || active_requests != 0;
+    mutex_unlock(&request_lock);
+    if(busy || mutex_trylock(&io_lock) != 0) {
+        set_status("Another operation is in progress. Retry shortly.");
+        return;
+    }
+    save_console_name_io(name, message, sizeof(message));
+    mutex_unlock(&io_lock);
+}
+
+static bool save_hostname_io(const char *hostname, char *message, size_t message_size) {
+    if(!receiver_settings_valid_hostname(hostname)) {
+        snprintf(message, message_size,
+                 "Invalid hostname (max 23 chars: letters, digits, '-', '.', '_').");
+        set_status(message);
+        return false;
+    }
+    enum receiver_settings_status result = receiver_settings_save_hostname(hostname);
+    if(result == RECEIVER_SETTINGS_OK) {
+        mutex_lock(&settings_lock);
+        snprintf(console_hostname, sizeof(console_hostname), "%s", hostname);
+        mutex_unlock(&settings_lock);
+        if(hostname[0])
+            snprintf(message, message_size, "Hostname set to %s.", hostname);
+        else
+            snprintf(message, message_size, "Hostname cleared.");
+        set_status(message);
+        return true;
+    }
+    snprintf(message, message_size, "Could not save hostname. %s",
+             receiver_settings_hostname_error(result));
+    set_status(message);
+    return false;
+}
+
+static void apply_hostname(const char *hostname) {
+    char message[128];
+    mutex_lock(&request_lock);
+    bool busy = launch_slot != 0 || local_vmu_pending || active_requests != 0;
+    mutex_unlock(&request_lock);
+    if(busy || mutex_trylock(&io_lock) != 0) {
+        set_status("Another operation is in progress. Retry shortly.");
+        return;
+    }
+    save_hostname_io(hostname, message, sizeof(message));
+    mutex_unlock(&io_lock);
+}
+
 static void exit_to_bios(void) {
     mutex_lock(&request_lock);
     if(launch_slot || local_vmu_pending || active_requests) {
@@ -899,15 +1004,41 @@ static bool all_zero(const uint8_t *bytes, size_t count) {
     return true;
 }
 
+static void percent_encode(const char *src, char *dst, size_t dst_size) {
+    static const char hex[] = "0123456789ABCDEF";
+    if(!dst_size)
+        return;
+    size_t out = 0;
+    for(const unsigned char *p = (const unsigned char *)src; *p; ++p) {
+        unsigned char c = *p;
+        if(c <= 0x20 || c >= 0x7f || c == '%') {
+            if(out + 3 >= dst_size)
+                break;
+            dst[out++] = '%';
+            dst[out++] = hex[c >> 4];
+            dst[out++] = hex[c & 0x0f];
+        } else {
+            if(out + 1 >= dst_size)
+                break;
+            dst[out++] = (char)c;
+        }
+    }
+    dst[out] = '\0';
+}
+
 static void format_system_state(char *out, size_t size) {
     struct receiver_clock_snapshot clock_snap;
     receiver_clock_read(&clock_snap);
 
     struct receiver_system_settings sys;
     bool sys_avail;
+    char name_copy[RECEIVER_NAME_MAX + 1];
+    char host_copy[RECEIVER_HOSTNAME_MAX + 1];
     mutex_lock(&settings_lock);
     sys = system_settings;
     sys_avail = system_settings_available;
+    memcpy(name_copy, console_name, sizeof(name_copy));
+    memcpy(host_copy, console_hostname, sizeof(host_copy));
     mutex_unlock(&settings_lock);
 
     mutex_lock(&request_lock);
@@ -919,7 +1050,11 @@ static void format_system_state(char *out, size_t size) {
     bool modem_conn = g_modem && modem_is_connected();
     bool net_ready = has_ip && (!g_modem || modem_conn);
     char ip[16] = "none";
-    if(has_ip)
+    mutex_lock(&status_lock);
+    if(observed_lan_ip[0])
+        snprintf(ip, sizeof(ip), "%s", observed_lan_ip);
+    mutex_unlock(&status_lock);
+    if(!strcmp(ip, "none") && has_ip)
         snprintf(ip, sizeof(ip), "%u.%u.%u.%u",
                  nic->ip_addr[0], nic->ip_addr[1], nic->ip_addr[2], nic->ip_addr[3]);
 
@@ -954,7 +1089,7 @@ static void format_system_state(char *out, size_t size) {
     for(size_t i = 0; i < RECEIVER_ID_SIZE; ++i)
         snprintf(id_hex + 2 * i, 3, "%02x", (unsigned)receiver_id[i]);
 
-    snprintf(out, size,
+    int written = snprintf(out, size,
              "id=%s net=%s net_ready=%u waiting_dial=%u modem_conn=%u ip=%s "
              "serial=%s gdemu=%u ntp=%u clock=%s time=%s zone=%s cp=%s "
              "cp_status=%s bios=%u lang=%u stereo=%u autostart=%u",
@@ -964,18 +1099,78 @@ static void format_system_state(char *out, size_t size) {
              zone ? zone : "UTC", clock_snap.checkpoint ? "on" : "off",
              cp_status, sys_avail ? 1u : 0u, sys_avail ? sys.language : 0u,
              sys_avail && sys.stereo ? 1u : 0u, sys_avail && sys.autostart ? 1u : 0u);
+    if(written < 0 || (size_t)written >= size)
+        return;
+    size_t pos = (size_t)written;
+    if(console_id_hex[0]) {
+        int n = snprintf(out + pos, size - pos, " cid=%s", console_id_hex);
+        if(n > 0 && (size_t)n < size - pos)
+            pos += (size_t)n;
+    }
+    if(ethernet_mac[0]) {
+        int n = snprintf(out + pos, size - pos, " mac=%s", ethernet_mac);
+        if(n > 0 && (size_t)n < size - pos)
+            pos += (size_t)n;
+    }
+    if(name_copy[0]) {
+        char enc[RECEIVER_NAME_MAX * 3 + 1];
+        percent_encode(name_copy, enc, sizeof(enc));
+        int n = snprintf(out + pos, size - pos, " name=%s", enc);
+        if(n > 0 && (size_t)n < size - pos)
+            pos += (size_t)n;
+    }
+    if(host_copy[0]) {
+        char enc[RECEIVER_HOSTNAME_MAX * 3 + 1];
+        percent_encode(host_copy, enc, sizeof(enc));
+        int n = snprintf(out + pos, size - pos, " host=%s", enc);
+        if(n > 0 && (size_t)n < size - pos)
+            pos += (size_t)n;
+    }
 }
 
 static void handle_system_request(struct connection *connection, uint8_t header[HEADER_SIZE],
                                   uint64_t deadline) {
-    if(!receive_exact(connection, header + REQUEST_TAG_SIZE, HEADER_SIZE - REQUEST_TAG_SIZE, deadline) ||
-       (connection->serial && connection->serial->remaining)) {
+    if(!receive_exact(connection, header + REQUEST_TAG_SIZE, HEADER_SIZE - REQUEST_TAG_SIZE, deadline)) {
         reply(connection, false, "Invalid or incomplete system request.");
         return;
     }
-    char state[360];
+    char state[508];
     char message[128];
     uint8_t sub = header[4];
+    if(sub == 7 || sub == 8) {
+        size_t max_len = sub == 7 ? RECEIVER_NAME_MAX : RECEIVER_HOSTNAME_MAX;
+        size_t len = header[5];
+        if(len > max_len || !all_zero(header + 6, HEADER_SIZE - 6)) {
+            reply(connection, false, sub == 7 ? "Invalid console name request." :
+                                                "Invalid hostname request.");
+            return;
+        }
+        char value[RECEIVER_NAME_MAX + 1];
+        if(len && !receive_exact(connection, value, len, deadline)) {
+            reply(connection, false, "Incomplete identity request.");
+            return;
+        }
+        value[len] = '\0';
+        if(connection->serial && connection->serial->remaining) {
+            reply(connection, false, "Unexpected bytes after identity request.");
+            return;
+        }
+        mutex_lock(&io_lock);
+        bool ok = sub == 7 ? save_console_name_io(value, message, sizeof(message)) :
+                             save_hostname_io(value, message, sizeof(message));
+        mutex_unlock(&io_lock);
+        if(!ok) {
+            reply(connection, false, message);
+            return;
+        }
+        format_system_state(state, sizeof(state));
+        reply(connection, true, state);
+        return;
+    }
+    if(connection->serial && connection->serial->remaining) {
+        reply(connection, false, "Invalid or incomplete system request.");
+        return;
+    }
     if(sub == 0) {
         if(!all_zero(header + 5, HEADER_SIZE - 5)) {
             reply(connection, false, "Invalid system status request.");
@@ -1489,7 +1684,7 @@ static void handle_vmu_manage_request(struct connection *connection, uint8_t hea
 
 static void handle_request_body(struct connection *connection, uint8_t header[HEADER_SIZE],
                                 uint64_t started) {
-    uint64_t deadline = started + TRANSFER_MS;
+    uint64_t deadline = started + connection->transfer_ms;
     if(!memcmp(header, "SYST", REQUEST_TAG_SIZE)) {
         handle_system_request(connection, header, deadline);
         return;
@@ -1590,9 +1785,34 @@ static void handle_request(struct connection *connection) {
     mutex_unlock(&request_lock);
 }
 
-static size_t discovery_reply(uint8_t packet[DISCOVERY_REPLY_SIZE], bool extended) {
-    memcpy(packet, extended ? "VMU3HERE" : "VMU2HERE", DISCOVERY_TAG_SIZE);
-    if(extended) {
+static size_t discovery_reply(uint8_t packet[DISCOVERY_V4_MAX_SIZE], unsigned version) {
+    if(version == 4) {
+        memcpy(packet, "VMU4HERE", DISCOVERY_TAG_SIZE);
+        memcpy(packet + DISCOVERY_SIZE, receiver_id, sizeof(receiver_id));
+        for(unsigned i = 0; i < 8; ++i)
+            packet[DISCOVERY_REPLY_SIZE + i] = (uint8_t)(console_id >> (8 * (7 - i)));
+        char name_copy[RECEIVER_NAME_MAX + 1];
+        char host_copy[RECEIVER_HOSTNAME_MAX + 1];
+        mutex_lock(&settings_lock);
+        memcpy(name_copy, console_name, sizeof(name_copy));
+        memcpy(host_copy, console_hostname, sizeof(host_copy));
+        mutex_unlock(&settings_lock);
+        size_t name_len = strlen(name_copy);
+        size_t host_len = strlen(host_copy);
+        if(name_len > RECEIVER_NAME_MAX)
+            name_len = RECEIVER_NAME_MAX;
+        if(host_len > RECEIVER_HOSTNAME_MAX)
+            host_len = RECEIVER_HOSTNAME_MAX;
+        packet[DISCOVERY_REPLY_SIZE + 8] = (uint8_t)name_len;
+        packet[DISCOVERY_REPLY_SIZE + 9] = (uint8_t)host_len;
+        if(name_len)
+            memcpy(packet + DISCOVERY_V4_HEADER_SIZE, name_copy, name_len);
+        if(host_len)
+            memcpy(packet + DISCOVERY_V4_HEADER_SIZE + name_len, host_copy, host_len);
+        return DISCOVERY_V4_HEADER_SIZE + name_len + host_len;
+    }
+    memcpy(packet, version == 3 ? "VMU3HERE" : "VMU2HERE", DISCOVERY_TAG_SIZE);
+    if(version == 3) {
         memcpy(packet + DISCOVERY_SIZE, receiver_id, sizeof(receiver_id));
         return DISCOVERY_REPLY_SIZE;
     }
@@ -1602,7 +1822,7 @@ static size_t discovery_reply(uint8_t packet[DISCOVERY_REPLY_SIZE], bool extende
 static void *serve_serial(void *arg) {
     (void)arg;
     static uint8_t image[TARGET_FILE_MAX];
-    uint8_t packet[DISCOVERY_REPLY_SIZE] = {0};
+    uint8_t packet[DISCOVERY_V4_MAX_SIZE] = {0};
     size_t tag_length = 0;
     for(;;) {
         int byte = serial_read_byte();
@@ -1622,12 +1842,14 @@ static void *serve_serial(void *arg) {
         tag_length = 0;
 
         bool open = !memcmp(packet, "VMU3OPEN", DISCOVERY_TAG_SIZE);
-        if(!open && memcmp(packet, "VMU3FIND", DISCOVERY_TAG_SIZE))
+        bool find4 = !memcmp(packet, "VMU4FIND", DISCOVERY_TAG_SIZE);
+        bool find3 = !memcmp(packet, "VMU3FIND", DISCOVERY_TAG_SIZE);
+        if(!open && !find4 && !find3)
             continue;
         if(!serial_receive_raw(packet + DISCOVERY_TAG_SIZE, DISCOVERY_SIZE - DISCOVERY_TAG_SIZE,
                                timer_ms_gettime64() + SERIAL_FRAME_MS))
             continue;
-        size_t reply_size = discovery_reply(packet, true);
+        size_t reply_size = discovery_reply(packet, find4 ? 4u : 3u);
         if(!serial_send_raw(packet, reply_size))
             continue;
         if(open) {
@@ -1669,7 +1891,7 @@ static void *serve_discovery(void *arg) {
     int fd = (int)(intptr_t)arg;
     for(;;) {
         /* Leave room for an extra byte so oversized datagrams are rejected. */
-        uint8_t packet[DISCOVERY_REPLY_SIZE + 1];
+        uint8_t packet[DISCOVERY_V4_MAX_SIZE + 1];
         struct sockaddr_in client;
         socklen_t client_size = sizeof(client);
         ssize_t count = recvfrom(fd, packet, sizeof(packet), 0,
@@ -1678,14 +1900,36 @@ static void *serve_discovery(void *arg) {
             thd_sleep(50);
             continue;
         }
-        if(count != DISCOVERY_SIZE)
+        bool is_v4 = count >= DISCOVERY_TAG_SIZE &&
+            !memcmp(packet, "VMU4FIND", DISCOVERY_TAG_SIZE);
+        unsigned version = 0;
+        if(count == DISCOVERY_V4_HINT_SIZE && is_v4) {
+            if(g_modem) {
+                const uint8_t *hint = packet + DISCOVERY_SIZE;
+                bool valid_unicast = hint[0] != 0 && hint[0] != 127 && hint[0] < 224 &&
+                    !(hint[0] == 169 && hint[1] == 254);
+                if(valid_unicast) {
+                    mutex_lock(&status_lock);
+                    snprintf(observed_lan_ip, sizeof(observed_lan_ip), "%u.%u.%u.%u",
+                             hint[0], hint[1], hint[2], hint[3]);
+                    mutex_unlock(&status_lock);
+                }
+            }
+            version = 4;
+        }
+        else if(count != DISCOVERY_SIZE)
             continue;
-        bool extended = !memcmp(packet, "VMU3FIND", DISCOVERY_TAG_SIZE);
-        if(!extended && memcmp(packet, "VMU2FIND", DISCOVERY_TAG_SIZE))
+        else if(is_v4)
+            version = 4;
+        else if(!memcmp(packet, "VMU3FIND", DISCOVERY_TAG_SIZE))
+            version = 3;
+        else if(!memcmp(packet, "VMU2FIND", DISCOVERY_TAG_SIZE))
+            version = 2;
+        else
             continue;
 
         /* Echo the query nonce and reply from the listening port. */
-        size_t reply_size = discovery_reply(packet, extended);
+        size_t reply_size = discovery_reply(packet, version);
         sendto(fd, packet, reply_size, MSG_DONTWAIT,
                (const struct sockaddr *)&client, client_size);
     }
@@ -1785,16 +2029,13 @@ static void *serve(void *mode) {
         .sin_addr.s_addr = htonl(INADDR_ANY),
     };
     if(bind(listener, (const struct sockaddr *)&address, sizeof(address)) < 0 ||
-       listen(listener, 3) < 0) {
+       listen(listener, 8) < 0) {
         set_status("Could not listen on TCP port 17421");
         close(listener);
         return NULL;
     }
-    if(modem)
-        set_status("Ready to transfer. Use --host with the displayed IP.");
-    else
-        set_status(start_discovery(&address) ? "Ready to transfer VMU files" :
-                   "LAN discovery unavailable. Specify a host.");
+    set_status(start_discovery(&address) ? "Ready to transfer VMU files" :
+               "LAN discovery unavailable. Specify a host.");
 
     for(;;) {
         int client = accept(listener, NULL, NULL);
@@ -2000,6 +2241,9 @@ static void build_ui_snapshot(struct receiver_ui_snapshot *snapshot,
     if(snapshot->has_address)
         snprintf(snapshot->ip, sizeof(snapshot->ip), "%u.%u.%u.%u",
                  nic->ip_addr[0], nic->ip_addr[1], nic->ip_addr[2], nic->ip_addr[3]);
+    mutex_lock(&status_lock);
+    snprintf(snapshot->lan_ip, sizeof(snapshot->lan_ip), "%s", observed_lan_ip);
+    mutex_unlock(&status_lock);
 
     if(!snapshot->launch_slot && modem && snapshot->has_address && !snapshot->modem_connected)
         snprintf(snapshot->status, sizeof(snapshot->status), "Modem disconnected. Restart to redial.");
@@ -2019,7 +2263,58 @@ static void build_ui_snapshot(struct receiver_ui_snapshot *snapshot,
     snapshot->system_settings_available = system_settings_available;
     snapshot->system_settings = system_settings;
     snapshot->system_settings_status = system_settings_status;
+    memcpy(snapshot->console_name, console_name, sizeof(snapshot->console_name));
+    memcpy(snapshot->hostname, console_hostname, sizeof(snapshot->hostname));
     mutex_unlock(&settings_lock);
+    memcpy(snapshot->console_id, console_id_hex, sizeof(snapshot->console_id));
+    memcpy(snapshot->mac, ethernet_mac, sizeof(snapshot->mac));
+    snapshot->keyboard_connected = maple_enum_type(0, MAPLE_FUNC_KEYBOARD) != NULL;
+}
+
+static struct receiver_ui_event poll_keyboard(struct receiver_ui *ui, bool busy) {
+    struct receiver_ui_event result = {0};
+    maple_device_t *device;
+    for(int index = 0; (device = maple_enum_type(index, MAPLE_FUNC_KEYBOARD)); ++index) {
+        const kbd_state_t *state = kbd_get_state(device);
+        kbd_region_t region = state ? state->region : KBD_REGION_US;
+        int raw;
+        while((raw = kbd_queue_pop(device, false)) != KBD_QUEUE_END) {
+            if(result.action != UI_ACTION_NONE ||
+               ui->tab != UI_TAB_SYSTEM || ui->system_view != UI_SYSTEM_TEXT_EDIT)
+                continue;
+            kbd_key_t key = (kbd_key_t)(raw & 0xff);
+            kbd_mods_t mods = {.raw = (uint8_t)((raw >> 8) & 0xff)};
+            kbd_leds_t leds = {.raw = (uint8_t)((raw >> 16) & 0xff)};
+            enum receiver_ui_key ui_key = UI_KEY_NONE;
+            char ch = 0;
+            switch(key) {
+                case KBD_KEY_BACKSPACE: ui_key = UI_KEY_BACKSPACE; break;
+                case KBD_KEY_DEL: ui_key = UI_KEY_DELETE; break;
+                case KBD_KEY_LEFT: ui_key = UI_KEY_LEFT; break;
+                case KBD_KEY_RIGHT: ui_key = UI_KEY_RIGHT; break;
+                case KBD_KEY_HOME: ui_key = UI_KEY_HOME; break;
+                case KBD_KEY_END: ui_key = UI_KEY_END; break;
+                case KBD_KEY_ENTER:
+                case KBD_KEY_PAD_ENTER: ui_key = UI_KEY_ENTER; break;
+                case KBD_KEY_ESCAPE: ui_key = UI_KEY_ESCAPE; break;
+                default:
+                    if((mods.raw & KBD_MOD_CTRL) && key == KBD_KEY_U)
+                        ui_key = UI_KEY_CLEAR;
+                    else {
+                        ch = kbd_key_to_ascii(key, region, mods, leds);
+                        if((unsigned char)ch >= 0x20 && (unsigned char)ch <= 0x7e)
+                            ui_key = UI_KEY_CHAR;
+                    }
+                    break;
+            }
+            if(ui_key != UI_KEY_NONE) {
+                struct receiver_ui_event ev = receiver_ui_key_event(ui, ui_key, ch, busy);
+                if(ev.action != UI_ACTION_NONE)
+                    result = ev;
+            }
+        }
+    }
+    return result;
 }
 
 static unsigned controller_buttons(void) {
@@ -2064,6 +2359,10 @@ int main(void) {
     receiver_clock_init();
     system_settings_status = receiver_settings_load_system(&system_settings);
     system_settings_available = system_settings_status == RECEIVER_SETTINGS_OK;
+    if(receiver_settings_load_name(console_name, sizeof(console_name)) != RECEIVER_SETTINGS_OK)
+        console_name[0] = '\0';
+    if(receiver_settings_load_hostname(console_hostname, sizeof(console_hostname)) != RECEIVER_SETTINGS_OK)
+        console_hostname[0] = '\0';
     receiver_ui_draw_startup("Checking GDEMU...");
     gdemu_init();
     receiver_ui_draw_startup("Starting receiver...");
@@ -2133,6 +2432,9 @@ int main(void) {
         struct receiver_ui_event event = receiver_ui_update(
             &ui, controller_buttons(), timer_ms_gettime64(), waiting_to_dial, busy,
             launch_in_progress, &snapshot);
+        struct receiver_ui_event kbd_event = poll_keyboard(&ui, busy || launch_in_progress);
+        if(event.action == UI_ACTION_NONE)
+            event = kbd_event;
         if(event.action == UI_ACTION_LAUNCH) {
             const char *error = reserve_launch(event.slot, false);
             if(error)
@@ -2181,6 +2483,10 @@ int main(void) {
             apply_system_settings(&next, next.autostart ?
                 "BIOS auto start enabled." : "BIOS auto start disabled.");
         }
+        else if(event.action == UI_ACTION_CONSOLE_NAME)
+            apply_console_name(event.text);
+        else if(event.action == UI_ACTION_HOSTNAME)
+            apply_hostname(event.text);
         else if(event.action == UI_ACTION_EXIT_BIOS)
             exit_to_bios();
         else if(event.action == UI_ACTION_DIAL && waiting_to_dial) {

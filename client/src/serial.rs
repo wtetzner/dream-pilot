@@ -1,4 +1,4 @@
-use crate::{crc32, TRANSFER_TIMEOUT};
+use crate::{crc32, discovery, TRANSFER_TIMEOUT};
 use serialport::{ClearBuffer, FlowControl, SerialPort, SerialPortType};
 use std::collections::BTreeSet;
 use std::hash::{BuildHasher, RandomState};
@@ -8,17 +8,21 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 const BAUD: u32 = 57_600;
-const DISCOVERY_TIMEOUT: Duration = Duration::from_millis(400);
+const DISCOVERY_V4_TIMEOUT: Duration = Duration::from_millis(200);
+const DISCOVERY_TIMEOUT: Duration = Duration::from_millis(250);
 const OPEN_TIMEOUT: Duration = Duration::from_millis(800);
 const FRAME_TIMEOUT: Duration = Duration::from_secs(2);
 const FRAME_CAPACITY: usize = 512;
 const FINAL_FRAME: u16 = 1 << 15;
 const ACK: u8 = 0x06;
 
-#[derive(Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct Receiver {
     pub path: String,
     pub id: [u8; 8],
+    pub console_id: Option<u64>,
+    pub name: Option<String>,
+    pub hostname: Option<String>,
 }
 
 fn supported_adapter(vid: u16, pid: u16) -> bool {
@@ -41,11 +45,7 @@ fn candidate_ports() -> Result<BTreeSet<String>, serialport::Error> {
         .collect())
 }
 
-fn handshake(
-    path: &str,
-    tag: &[u8; 8],
-    timeout: Duration,
-) -> Result<(Box<dyn SerialPort>, [u8; 8]), String> {
+fn open_port(path: &str, timeout: Duration) -> Result<Box<dyn SerialPort>, String> {
     // Darwin pseudo-terminals (including Flycast's serial port) have no
     // physical baud rate and do not support the baud-rate ioctl.
     let is_darwin_pty = cfg!(target_os = "macos")
@@ -53,14 +53,22 @@ fn handshake(
             !suffix.is_empty() && suffix.bytes().all(|byte| byte.is_ascii_digit())
         });
     let baud = if is_darwin_pty { 0 } else { BAUD };
-    let mut port = serialport::new(path, baud)
+    let port = serialport::new(path, baud)
         .flow_control(FlowControl::None)
         .timeout(timeout)
         .open()
         .map_err(|error| format!("opening serial port {path}: {error}"))?;
     port.clear(ClearBuffer::Input)
         .map_err(|error| format!("clearing serial input on {path}: {error}"))?;
+    Ok(port)
+}
 
+fn handshake(
+    path: &str,
+    tag: &[u8; 8],
+    timeout: Duration,
+) -> Result<(Box<dyn SerialPort>, [u8; 8]), String> {
+    let mut port = open_port(path, timeout)?;
     let nonce = RandomState::new().hash_one(0u8).to_be_bytes();
     let mut request = [0; 16];
     request[..8].copy_from_slice(tag);
@@ -73,6 +81,62 @@ fn handshake(
         return Err(format!("unexpected reply from serial port {path}"));
     }
     Ok((port, reply[16..].try_into().unwrap()))
+}
+
+fn discover_port(path: &str) -> Option<Receiver> {
+    let mut port = open_port(path, DISCOVERY_V4_TIMEOUT).ok()?;
+    let nonce = RandomState::new().hash_one(0u8).to_be_bytes();
+
+    // Try VMU4FIND first so current receivers return Console ID, Name, and Hostname.
+    let mut request = [0; 16];
+    request[..8].copy_from_slice(b"VMU4FIND");
+    request[8..].copy_from_slice(&nonce);
+    let mut header = [0u8; 34];
+    if port.write_all(&request).is_ok()
+        && read_handshake_reply(port.as_mut(), &mut header, DISCOVERY_V4_TIMEOUT).is_ok()
+        && &header[..8] == b"VMU4HERE"
+        && header[8..16] == nonce
+    {
+        let name_len = usize::from(header[32]);
+        let host_len = usize::from(header[33]);
+        if name_len <= 32 && host_len <= 23 {
+            let mut body = vec![0u8; 18 + name_len + host_len];
+            body[..18].copy_from_slice(&header[16..34]);
+            if name_len + host_len == 0
+                || read_handshake_reply(port.as_mut(), &mut body[18..], DISCOVERY_V4_TIMEOUT)
+                    .is_ok()
+            {
+                if let Some((id, console_id, name, hostname)) = discovery::parse_v4_metadata(&body) {
+                    return Some(Receiver {
+                        path: path.to_owned(),
+                        id,
+                        console_id,
+                        name,
+                        hostname,
+                    });
+                }
+            }
+        }
+    }
+
+    // Fall back to VMU3FIND for older receivers that ignore VMU4FIND.
+    let _ = port.clear(ClearBuffer::Input);
+    request[..8].copy_from_slice(b"VMU3FIND");
+    let mut reply = [0u8; 24];
+    if port.write_all(&request).is_ok()
+        && read_handshake_reply(port.as_mut(), &mut reply, DISCOVERY_TIMEOUT).is_ok()
+        && &reply[..8] == b"VMU3HERE"
+        && reply[8..16] == nonce
+    {
+        return Some(Receiver {
+            path: path.to_owned(),
+            id: reply[16..24].try_into().unwrap(),
+            console_id: None,
+            name: None,
+            hostname: None,
+        });
+    }
+    None
 }
 
 fn read_handshake_reply(
@@ -102,12 +166,7 @@ pub(super) fn discover() -> Result<Vec<Receiver>, String> {
     thread::scope(|scope| {
         let probes: Vec<_> = paths
             .into_iter()
-            .map(|path| {
-                scope.spawn(move || {
-                    let (_, id) = handshake(&path, b"VMU3FIND", DISCOVERY_TIMEOUT).ok()?;
-                    Some(Receiver { path, id })
-                })
-            })
+            .map(|path| scope.spawn(move || discover_port(&path)))
             .collect();
         Ok(probes
             .into_iter()

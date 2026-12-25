@@ -702,6 +702,125 @@ static void test_system_settings(void) {
     }) == RECEIVER_SETTINGS_FULL && write_calls == writes && !erase_calls);
 }
 
+static void test_console_name_and_hostname(void) {
+    /* Validation checks */
+    assert(receiver_settings_valid_name(""));
+    assert(receiver_settings_valid_name("Living Room DC"));
+    assert(!receiver_settings_valid_name(" leading"));
+    assert(!receiver_settings_valid_name("trailing "));
+    assert(!receiver_settings_valid_name("bad\nchar"));
+    assert(!receiver_settings_valid_name("123456789012345678901234567890123")); /* 33 chars */
+    assert(receiver_settings_valid_name("12345678901234567890123456789012")); /* 32 chars */
+
+    assert(receiver_settings_valid_hostname(""));
+    assert(receiver_settings_valid_hostname("dc-living"));
+    assert(receiver_settings_valid_hostname("dc_01.local"));
+    assert(!receiver_settings_valid_hostname("-leading"));
+    assert(!receiver_settings_valid_hostname("trailing-"));
+    assert(!receiver_settings_valid_hostname(".leading"));
+    assert(!receiver_settings_valid_hostname("has space"));
+    assert(!receiver_settings_valid_hostname("123456789012345678901234")); /* 24 chars */
+    assert(receiver_settings_valid_hostname("12345678901234567890123")); /* 23 chars */
+
+    /* Virgin partition 3: clearing when never set consumes no flash. */
+    reset(false);
+    char loaded[RECEIVER_NAME_MAX + 1] = "sentinel";
+    assert(receiver_settings_load_name(loaded, sizeof(loaded)) == RECEIVER_SETTINGS_MISSING);
+    assert(loaded[0] == '\0');
+    assert(receiver_settings_save_name("") == RECEIVER_SETTINGS_OK);
+    assert(write_calls == 0);
+
+    /* First save initializes partition + writes name block + default config + header. */
+    assert(receiver_settings_save_name("Living Room DC") == RECEIVER_SETTINGS_OK);
+    assert(receiver_settings_load_name(loaded, sizeof(loaded)) == RECEIVER_SETTINGS_OK);
+    assert(!strcmp(loaded, "Living Room DC"));
+    struct receiver_preferences prefs = {0};
+    assert(receiver_settings_load(&prefs) == RECEIVER_SETTINGS_OK);
+    assert(prefs.zone == 0 && prefs.checkpoint && prefs.ntp_enabled);
+    assert(count_allocated() == 4);
+
+    /* Saving identical name performs no writes. */
+    int writes = write_calls;
+    assert(receiver_settings_save_name("Living Room DC") == RECEIVER_SETTINGS_OK);
+    assert(write_calls == writes && count_allocated() == 4);
+
+    /* Updating name appends only 1 physical block and preserves timezone prefs. */
+    size_t nyc = 0;
+    assert(receiver_zone_find("America/New_York", &nyc));
+    prefs.zone = nyc;
+    assert(receiver_settings_save(&prefs) == RECEIVER_SETTINGS_OK);
+    assert(count_allocated() == 5);
+    assert(receiver_settings_save_name("Desk DC") == RECEIVER_SETTINGS_OK);
+    assert(count_allocated() == 6);
+    assert(receiver_settings_load_name(loaded, sizeof(loaded)) == RECEIVER_SETTINGS_OK);
+    assert(!strcmp(loaded, "Desk DC"));
+    assert(receiver_settings_load(&prefs) == RECEIVER_SETTINGS_OK && prefs.zone == nyc);
+
+    /* Clearing appends a length-0 record and loads back empty. */
+    assert(receiver_settings_save_name("") == RECEIVER_SETTINGS_OK);
+    assert(count_allocated() == 7);
+    assert(receiver_settings_load_name(loaded, sizeof(loaded)) == RECEIVER_SETTINGS_OK);
+    assert(loaded[0] == '\0');
+    writes = write_calls;
+    assert(receiver_settings_save_name("") == RECEIVER_SETTINGS_OK && write_calls == writes);
+
+    /* Partition 2 ISP hostname: missing initially, clearing is a no-op. */
+    reset_system(true);
+    char host[RECEIVER_HOSTNAME_MAX + 1] = "sentinel";
+    assert(receiver_settings_load_hostname(host, sizeof(host)) == RECEIVER_SETTINGS_MISSING);
+    assert(host[0] == '\0');
+    assert(receiver_settings_save_hostname("") == RECEIVER_SETTINGS_OK);
+    assert(write_calls == 0);
+
+    /* Creating new 0xE0 block sets SEGA + DHCP + hostname. */
+    assert(receiver_settings_save_hostname("dc-living") == RECEIVER_SETTINGS_OK);
+    assert(count_allocated() == 1);
+    verify_block(1, FLASHROM_B1_IP_SETTINGS);
+    const uint8_t *isp = physical(1);
+    assert(!memcmp(isp + 2, "SEGA", 4) && isp[2 + 4] == FLASHROM_ISP_DHCP);
+    assert(!strcmp((const char *)(isp + 2 + 36), "dc-living"));
+    assert(receiver_settings_load_hostname(host, sizeof(host)) == RECEIVER_SETTINGS_OK);
+    assert(!strcmp(host, "dc-living"));
+
+    /* Saving identical hostname is a no-op. */
+    writes = write_calls;
+    assert(receiver_settings_save_hostname("dc-living") == RECEIVER_SETTINGS_OK);
+    assert(write_calls == writes && count_allocated() == 1);
+
+    /* Updating an existing 0xE0 block preserves static IP / DNS / gateway bytes verbatim. */
+    reset_system(true);
+    uint8_t existing_e0[60];
+    memset(existing_e0, 0, sizeof(existing_e0));
+    memcpy(existing_e0, "SEGA", 4);
+    existing_e0[4] = 3; /* static IP */
+    existing_e0[8] = 192; existing_e0[9] = 168; existing_e0[10] = 1; existing_e0[11] = 42;
+    existing_e0[12] = 255; existing_e0[13] = 255; existing_e0[14] = 255; existing_e0[15] = 0;
+    existing_e0[28] = 192; existing_e0[29] = 168; existing_e0[30] = 1; existing_e0[31] = 1;
+    memcpy(existing_e0 + 36, "old-host", 8);
+    claim(FLASHROM_B1_IP_SETTINGS, existing_e0);
+    memcpy(before, flash, sizeof(flash));
+
+    assert(receiver_settings_load_hostname(host, sizeof(host)) == RECEIVER_SETTINGS_OK);
+    assert(!strcmp(host, "old-host"));
+    assert(receiver_settings_save_hostname("new-host") == RECEIVER_SETTINGS_OK);
+    assert(count_allocated() == 2);
+    verify_block(2, FLASHROM_B1_IP_SETTINGS);
+    const uint8_t *updated_e0 = physical(2);
+    assert(!memcmp(updated_e0 + 2, existing_e0, 36));
+    assert(!strcmp((const char *)(updated_e0 + 2 + 36), "new-host"));
+    verify_prefix_unchanged(1);
+
+    /* Clearing hostname preserves the static IP fields and zeros hostname bytes. */
+    assert(receiver_settings_save_hostname("") == RECEIVER_SETTINGS_OK);
+    assert(count_allocated() == 3);
+    const uint8_t *cleared_e0 = physical(3);
+    assert(!memcmp(cleared_e0 + 2, existing_e0, 36));
+    for(unsigned i = 0; i < 24; ++i)
+        assert(cleared_e0[2 + 36 + i] == 0);
+    assert(receiver_settings_load_hostname(host, sizeof(host)) == RECEIVER_SETTINGS_OK);
+    assert(host[0] == '\0');
+}
+
 int main(void) {
     test_virgin();
     test_existing_and_full();
@@ -712,6 +831,7 @@ int main(void) {
     test_checkpoint_errors();
     test_checkpoint_interruption();
     test_system_settings();
+    test_console_name_and_hostname();
     puts("Receiver flash settings tests passed");
     return 0;
 }

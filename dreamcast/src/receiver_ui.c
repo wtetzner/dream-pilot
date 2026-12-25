@@ -293,18 +293,240 @@ static void adjust_clock_field(struct receiver_clock_time *t, unsigned field, in
     }
 }
 
+static bool text_char_allowed(bool hostname, unsigned char c) {
+    if(hostname)
+        return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+               (c >= '0' && c <= '9') || c == '-' || c == '.' || c == '_';
+    return c >= 0x20 && c <= 0x7e;
+}
+
+static size_t text_max_len(bool hostname) {
+    return hostname ? RECEIVER_HOSTNAME_MAX : RECEIVER_NAME_MAX;
+}
+
+static const char *osk_chars(bool hostname, unsigned page, unsigned row) {
+    if(row == 0)
+        return "1234567890";
+    if(hostname) {
+        static const char *const lower[3] = {"qwertyuiop", "asdfghjkl-", "zxcvbnm._"};
+        static const char *const upper[3] = {"QWERTYUIOP", "ASDFGHJKL-", "ZXCVBNM._"};
+        if(row >= 1 && row <= 3)
+            return page == 1 ? upper[row - 1] : lower[row - 1];
+        return "";
+    }
+    static const char *const pages[3][3] = {
+        {"qwertyuiop", "asdfghjkl-", "zxcvbnm,._"},
+        {"QWERTYUIOP", "ASDFGHJKL-", "ZXCVBNM,._"},
+        {"!@#$%^&*()", "+=[]{};:'\"", "<>?\\|~`/-_"},
+    };
+    if(row >= 1 && row <= 3)
+        return pages[page < 3 ? page : 0][row - 1];
+    return "";
+}
+
+unsigned receiver_ui_osk_row_len(bool hostname, unsigned row) {
+    if(row < 4)
+        return (unsigned)strlen(osk_chars(hostname, 0, row));
+    if(row == 4)
+        return hostname ? 4u : 5u;
+    return 0;
+}
+
+const char *receiver_ui_osk_label(bool hostname, unsigned page, unsigned row,
+                                  unsigned col, char scratch[8]) {
+    if(row < 4) {
+        const char *chars = osk_chars(hostname, page, row);
+        size_t len = strlen(chars);
+        if(col < len) {
+            scratch[0] = chars[col];
+            scratch[1] = '\0';
+            return scratch;
+        }
+        return "";
+    }
+    if(row == 4) {
+        if(hostname) {
+            switch(col) {
+                case 0: return page == 1 ? "abc" : "ABC";
+                case 1: return "Bksp";
+                case 2: return "Clear";
+                case 3: return "Save";
+                default: return "";
+            }
+        }
+        switch(col) {
+            case 0: return page == 0 ? "ABC" : page == 1 ? "#+=" : "abc";
+            case 1: return "Space";
+            case 2: return "Bksp";
+            case 3: return "Clear";
+            case 4: return "Save";
+            default: return "";
+        }
+    }
+    return "";
+}
+
+static void open_text_editor(struct receiver_ui *ui, bool hostname, const char *initial) {
+    ui->system_view = UI_SYSTEM_TEXT_EDIT;
+    ui->text_edit_hostname = hostname;
+    ui->text_edit_error[0] = '\0';
+    ui->osk_row = 1;
+    ui->osk_col = 0;
+    ui->osk_page = 0;
+    size_t max_len = text_max_len(hostname);
+    size_t len = 0;
+    if(initial) {
+        while(initial[len] && len < max_len) {
+            ui->text_edit[len] = initial[len];
+            ++len;
+        }
+    }
+    ui->text_edit[len] = '\0';
+    ui->text_edit_len = len;
+    ui->text_edit_cursor = len;
+}
+
+static void text_edit_insert(struct receiver_ui *ui, char ch) {
+    if(!text_char_allowed(ui->text_edit_hostname, (unsigned char)ch))
+        return;
+    size_t max_len = text_max_len(ui->text_edit_hostname);
+    if(ui->text_edit_len >= max_len)
+        return;
+    size_t pos = ui->text_edit_cursor <= ui->text_edit_len ? ui->text_edit_cursor : ui->text_edit_len;
+    memmove(ui->text_edit + pos + 1, ui->text_edit + pos, ui->text_edit_len - pos + 1);
+    ui->text_edit[pos] = ch;
+    ++ui->text_edit_len;
+    ui->text_edit_cursor = pos + 1;
+    ui->text_edit_error[0] = '\0';
+}
+
+static void text_edit_backspace(struct receiver_ui *ui) {
+    if(!ui->text_edit_cursor || !ui->text_edit_len)
+        return;
+    size_t pos = ui->text_edit_cursor;
+    memmove(ui->text_edit + pos - 1, ui->text_edit + pos, ui->text_edit_len - pos + 1);
+    --ui->text_edit_len;
+    --ui->text_edit_cursor;
+    ui->text_edit_error[0] = '\0';
+}
+
+static void text_edit_delete(struct receiver_ui *ui) {
+    if(ui->text_edit_cursor >= ui->text_edit_len)
+        return;
+    size_t pos = ui->text_edit_cursor;
+    memmove(ui->text_edit + pos, ui->text_edit + pos + 1, ui->text_edit_len - pos);
+    --ui->text_edit_len;
+    ui->text_edit_error[0] = '\0';
+}
+
+static void text_edit_clear(struct receiver_ui *ui) {
+    ui->text_edit[0] = '\0';
+    ui->text_edit_len = 0;
+    ui->text_edit_cursor = 0;
+    ui->text_edit_error[0] = '\0';
+}
+
+static struct receiver_ui_event text_edit_commit(struct receiver_ui *ui, bool busy) {
+    const struct receiver_ui_event none = {0};
+    if(busy)
+        return none;
+    size_t start = 0, end = ui->text_edit_len;
+    while(start < end && ui->text_edit[start] == ' ')
+        ++start;
+    while(end > start && ui->text_edit[end - 1] == ' ')
+        --end;
+    size_t len = end - start;
+    char trimmed[RECEIVER_NAME_MAX + 1];
+    memcpy(trimmed, ui->text_edit + start, len);
+    trimmed[len] = '\0';
+    if(ui->text_edit_hostname && len > 0) {
+        if(trimmed[0] == '-' || trimmed[0] == '.' ||
+           trimmed[len - 1] == '-' || trimmed[len - 1] == '.') {
+            snprintf(ui->text_edit_error, sizeof(ui->text_edit_error),
+                     "Hostname cannot start or end with '-' or '.'.");
+            return none;
+        }
+        for(size_t i = 0; i < len; ++i) {
+            if(!text_char_allowed(true, (unsigned char)trimmed[i])) {
+                snprintf(ui->text_edit_error, sizeof(ui->text_edit_error),
+                         "Hostname allows letters, digits, '-', '.', and '_'.");
+                return none;
+            }
+        }
+    }
+    ui->system_view = UI_SYSTEM_OVERVIEW;
+    ui->text_edit_error[0] = '\0';
+    struct receiver_ui_event event = {
+        .action = ui->text_edit_hostname ? UI_ACTION_HOSTNAME : UI_ACTION_CONSOLE_NAME,
+    };
+    memcpy(event.text, trimmed, len + 1);
+    return event;
+}
+
+struct receiver_ui_event receiver_ui_key_event(struct receiver_ui *ui,
+    enum receiver_ui_key key, char ch, bool busy) {
+    const struct receiver_ui_event none = {0};
+    if(!ui || ui->tab != UI_TAB_SYSTEM || ui->system_view != UI_SYSTEM_TEXT_EDIT)
+        return none;
+    switch(key) {
+        case UI_KEY_NONE:
+            return none;
+        case UI_KEY_CHAR:
+            text_edit_insert(ui, ch);
+            return none;
+        case UI_KEY_BACKSPACE:
+            text_edit_backspace(ui);
+            return none;
+        case UI_KEY_DELETE:
+            text_edit_delete(ui);
+            return none;
+        case UI_KEY_LEFT:
+            if(ui->text_edit_cursor > 0)
+                --ui->text_edit_cursor;
+            return none;
+        case UI_KEY_RIGHT:
+            if(ui->text_edit_cursor < ui->text_edit_len)
+                ++ui->text_edit_cursor;
+            return none;
+        case UI_KEY_HOME:
+            ui->text_edit_cursor = 0;
+            return none;
+        case UI_KEY_END:
+            ui->text_edit_cursor = ui->text_edit_len;
+            return none;
+        case UI_KEY_CLEAR:
+            text_edit_clear(ui);
+            return none;
+        case UI_KEY_ESCAPE:
+            ui->system_view = UI_SYSTEM_OVERVIEW;
+            ui->text_edit_error[0] = '\0';
+            return none;
+        case UI_KEY_ENTER:
+            return text_edit_commit(ui, busy);
+    }
+    return none;
+}
+
 static struct receiver_ui_event update_system(struct receiver_ui *ui, unsigned pressed,
     unsigned direction, bool busy, const struct receiver_ui_snapshot *snapshot) {
     const struct receiver_ui_event none = {0};
     if(ui->system_view == UI_SYSTEM_OVERVIEW) {
         if(direction == UI_UP || direction == UI_DOWN) {
             ui->system_selected = navigate_list(ui->system_selected, UI_SYSTEM_ITEM_COUNT,
-                                                UI_SYSTEM_ITEM_COUNT, direction);
+                                                RECEIVER_UI_SYSTEM_ROWS, direction);
+            ui->system_scroll = scroll_to_selection(ui->system_scroll, ui->system_selected,
+                                                    UI_SYSTEM_ITEM_COUNT, RECEIVER_UI_SYSTEM_ROWS);
             return none;
         }
         if(!(pressed & UI_A) || busy || !snapshot)
             return none;
         switch(ui->system_selected) {
+            case UI_SYSTEM_CONSOLE_NAME:
+                open_text_editor(ui, false, snapshot->console_name);
+                return none;
+            case UI_SYSTEM_HOSTNAME:
+                open_text_editor(ui, true, snapshot->hostname);
+                return none;
             case UI_SYSTEM_CLOCK_MODE:
                 return (struct receiver_ui_event){
                     .action = UI_ACTION_CLOCK_NTP,
@@ -348,6 +570,79 @@ static struct receiver_ui_event update_system(struct receiver_ui *ui, unsigned p
             case UI_SYSTEM_EXIT_BIOS:
                 ui->system_view = UI_SYSTEM_BIOS_CONFIRM;
                 return none;
+        }
+        return none;
+    }
+
+    if(ui->system_view == UI_SYSTEM_TEXT_EDIT) {
+        if(pressed & UI_B) {
+            ui->system_view = UI_SYSTEM_OVERVIEW;
+            ui->text_edit_error[0] = '\0';
+            return none;
+        }
+        if(pressed & UI_START)
+            return text_edit_commit(ui, busy);
+        if(pressed & UI_PREV_TAB) {
+            if(ui->text_edit_cursor > 0)
+                --ui->text_edit_cursor;
+            return none;
+        }
+        if(pressed & UI_NEXT_TAB) {
+            if(ui->text_edit_cursor < ui->text_edit_len)
+                ++ui->text_edit_cursor;
+            return none;
+        }
+        if(pressed & UI_X) {
+            text_edit_backspace(ui);
+            return none;
+        }
+        if(pressed & UI_Y) {
+            if(ui->text_edit_hostname)
+                ui->osk_page = (ui->osk_page + 1) % 2;
+            else
+                text_edit_insert(ui, ' ');
+            return none;
+        }
+        if(direction == UI_LEFT || direction == UI_RIGHT) {
+            unsigned len = receiver_ui_osk_row_len(ui->text_edit_hostname, ui->osk_row);
+            if(len)
+                ui->osk_col = direction == UI_LEFT ? (ui->osk_col + len - 1) % len :
+                                                     (ui->osk_col + 1) % len;
+            return none;
+        }
+        if(direction == UI_UP || direction == UI_DOWN) {
+            unsigned old_len = receiver_ui_osk_row_len(ui->text_edit_hostname, ui->osk_row);
+            ui->osk_row = direction == UI_UP ? (ui->osk_row + 4) % 5 : (ui->osk_row + 1) % 5;
+            unsigned new_len = receiver_ui_osk_row_len(ui->text_edit_hostname, ui->osk_row);
+            if(old_len && new_len && old_len != new_len)
+                ui->osk_col = (ui->osk_col * new_len) / old_len;
+            if(ui->osk_col >= new_len && new_len)
+                ui->osk_col = new_len - 1;
+            return none;
+        }
+        if(pressed & UI_A) {
+            if(ui->osk_row < 4) {
+                const char *chars = osk_chars(ui->text_edit_hostname, ui->osk_page, ui->osk_row);
+                if(ui->osk_col < strlen(chars))
+                    text_edit_insert(ui, chars[ui->osk_col]);
+                return none;
+            }
+            if(ui->text_edit_hostname) {
+                switch(ui->osk_col) {
+                    case 0: ui->osk_page = (ui->osk_page + 1) % 2; break;
+                    case 1: text_edit_backspace(ui); break;
+                    case 2: text_edit_clear(ui); break;
+                    case 3: return text_edit_commit(ui, busy);
+                }
+            } else {
+                switch(ui->osk_col) {
+                    case 0: ui->osk_page = (ui->osk_page + 1) % 3; break;
+                    case 1: text_edit_insert(ui, ' '); break;
+                    case 2: text_edit_backspace(ui); break;
+                    case 3: text_edit_clear(ui); break;
+                    case 4: return text_edit_commit(ui, busy);
+                }
+            }
         }
         return none;
     }
@@ -994,7 +1289,8 @@ struct receiver_ui_event receiver_ui_update(struct receiver_ui *ui, unsigned but
     if(invalidate_vmu_selection(ui, snapshot) && ui->tab == UI_TAB_VMUS)
         return event;
 
-    if(pressed & (UI_PREV_TAB | UI_NEXT_TAB | UI_START)) {
+    bool editing_text = ui->tab == UI_TAB_SYSTEM && ui->system_view == UI_SYSTEM_TEXT_EDIT;
+    if(!editing_text && (pressed & (UI_PREV_TAB | UI_NEXT_TAB | UI_START))) {
         switch_tab(ui, (pressed & UI_PREV_TAB) != 0);
         update_vmu_icon_animation(ui, now_ms, snapshot);
         return event;

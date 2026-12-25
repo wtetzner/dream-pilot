@@ -334,8 +334,51 @@ static void check_system_tab(void) {
     no_action(connection_tap(&ui, UI_PREV_TAB, false, false, &snapshot));
     assert(ui.tab == UI_TAB_SYSTEM && ui.system_view == UI_SYSTEM_OVERVIEW && ui.system_selected == 0);
 
+    // Console name editing via on-screen keyboard and physical keyboard.
+    snprintf(snapshot.console_name, sizeof(snapshot.console_name), "DC");
+    snprintf(snapshot.hostname, sizeof(snapshot.hostname), "dc-01");
+    no_action(connection_tap(&ui, UI_A, false, false, &snapshot));
+    assert(ui.system_view == UI_SYSTEM_TEXT_EDIT && !ui.text_edit_hostname);
+    assert(!strcmp(ui.text_edit, "DC") && ui.text_edit_cursor == 2);
+    // Start does not switch tabs while editing text; B cancels.
+    no_action(connection_tap(&ui, UI_PREV_TAB, false, false, &snapshot));
+    assert(ui.tab == UI_TAB_SYSTEM && ui.system_view == UI_SYSTEM_TEXT_EDIT && ui.text_edit_cursor == 1);
+    no_action(connection_tap(&ui, UI_NEXT_TAB, false, false, &snapshot));
+    assert(ui.text_edit_cursor == 2);
+    no_action(connection_tap(&ui, UI_Y, false, false, &snapshot)); // Space
+    assert(!strcmp(ui.text_edit, "DC "));
+    no_action(receiver_ui_key_event(&ui, UI_KEY_CHAR, '2', false));
+    assert(!strcmp(ui.text_edit, "DC 2"));
+    no_action(receiver_ui_key_event(&ui, UI_KEY_LEFT, 0, false));
+    no_action(receiver_ui_key_event(&ui, UI_KEY_CHAR, '#', false));
+    assert(!strcmp(ui.text_edit, "DC #2"));
+    no_action(receiver_ui_key_event(&ui, UI_KEY_BACKSPACE, 0, false));
+    assert(!strcmp(ui.text_edit, "DC 2"));
+    struct receiver_ui_event event = receiver_ui_key_event(&ui, UI_KEY_ENTER, 0, false);
+    assert(event.action == UI_ACTION_CONSOLE_NAME && !strcmp(event.text, "DC 2"));
+    assert(ui.system_view == UI_SYSTEM_OVERVIEW);
+
+    // Hostname editing rejects leading '-' and blocks spaces.
+    goto_system_row(&ui, UI_SYSTEM_HOSTNAME, &snapshot);
+    no_action(connection_tap(&ui, UI_A, false, false, &snapshot));
+    assert(ui.system_view == UI_SYSTEM_TEXT_EDIT && ui.text_edit_hostname);
+    no_action(receiver_ui_key_event(&ui, UI_KEY_CLEAR, 0, false));
+    no_action(receiver_ui_key_event(&ui, UI_KEY_CHAR, ' ', false)); // ignored for hostname
+    assert(ui.text_edit_len == 0);
+    no_action(receiver_ui_key_event(&ui, UI_KEY_CHAR, '-', false));
+    no_action(receiver_ui_key_event(&ui, UI_KEY_CHAR, 'a', false));
+    no_action(receiver_ui_key_event(&ui, UI_KEY_ENTER, 0, false)); // blocked by validation
+    assert(ui.system_view == UI_SYSTEM_TEXT_EDIT && ui.text_edit_error[0] != '\0');
+    no_action(receiver_ui_key_event(&ui, UI_KEY_HOME, 0, false));
+    no_action(receiver_ui_key_event(&ui, UI_KEY_DELETE, 0, false));
+    assert(!strcmp(ui.text_edit, "a"));
+    event = connection_tap(&ui, UI_START, false, false, &snapshot);
+    assert(event.action == UI_ACTION_HOSTNAME && !strcmp(event.text, "a"));
+    assert(ui.system_view == UI_SYSTEM_OVERVIEW);
+
     // Clock sync mode toggle (NTP <-> Manual).
-    struct receiver_ui_event event = connection_tap(&ui, UI_A, false, false, &snapshot);
+    goto_system_row(&ui, UI_SYSTEM_CLOCK_MODE, &snapshot);
+    event = connection_tap(&ui, UI_A, false, false, &snapshot);
     assert(event.action == UI_ACTION_CLOCK_NTP && event.slot == 0);
     snapshot.ntp_enabled = false;
     event = connection_tap(&ui, UI_A, false, false, &snapshot);

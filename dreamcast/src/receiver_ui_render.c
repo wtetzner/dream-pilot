@@ -116,10 +116,19 @@ static void present(void) {
 }
 
 static void header(const struct receiver_ui_snapshot *snapshot) {
-    text_at(LEFT, 21, 300, UI_FONT_TITLE, primary, "DreamPilot");
+    text_at(LEFT, 21, 160, UI_FONT_TITLE, primary, "DreamPilot");
+    const char *title_name = snapshot->console_name[0] ? snapshot->console_name :
+                             snapshot->hostname[0] ? snapshot->hostname : NULL;
+    if(title_name) {
+        int name_x = LEFT + receiver_font_width(UI_FONT_TITLE, "DreamPilot") + 10;
+        int avail = 330 - name_x;
+        if(avail > 24)
+            text_at(name_x, 30, avail, UI_FONT_SMALL, accent, title_name);
+    }
 
     bool connected = snapshot->has_address && (!snapshot->modem || snapshot->modem_connected);
-    const char *label = connected ? snapshot->ip :
+    const char *display_ip = snapshot->lan_ip[0] ? snapshot->lan_ip : snapshot->ip;
+    const char *label = connected ? display_ip :
         snapshot->serial ? "Serial ready" : "Offline";
     text_right(337, 31, RIGHT - 112 - 337, UI_FONT_SMALL,
                connected || snapshot->serial ? green : muted, label);
@@ -1277,28 +1286,59 @@ static void draw_vmus(const struct receiver_ui *ui, const struct receiver_ui_sna
     }
 }
 
-static void connection_card(int y, int height, const char *name, const char *state, uint16_t state_color) {
-    card(LEFT, y, RIGHT - LEFT, height, false);
-    text_at(LEFT + 15, y + 9, 330, UI_FONT_BODY, primary, name);
-    rounded_box(RIGHT - 139, y + 10, 125, 24, background);
-    text_center(RIGHT - 135, y + 12, 117, UI_FONT_SMALL, state_color, state);
-    box(LEFT + 15, y + 44, RIGHT - LEFT - 30, 1, border);
-}
-
 static void draw_connection(const struct receiver_ui_snapshot *snapshot) {
+    const int w = RIGHT - LEFT;
+
+    /* Console identity card (Name, Hostname, 64-bit Console ID) */
+    char cid_label[32] = "";
+    if(snapshot->console_id[0])
+        snprintf(cid_label, sizeof(cid_label), "ID %s", snapshot->console_id);
+    card(LEFT, 114, w, 94, false);
+    text_at(LEFT + 15, 119, 180, UI_FONT_BODY, primary, "Console");
+    if(cid_label[0])
+        text_right(LEFT + 195, 122, w - 210, UI_FONT_SMALL, muted, cid_label);
+    box(LEFT + 15, 146, w - 30, 1, border);
+    text_at(LEFT + 15, 151, 120, UI_FONT_BODY, muted, "Name");
+    text_right(LEFT + 140, 151, w - 155, UI_FONT_BODY,
+               snapshot->console_name[0] ? primary : muted,
+               snapshot->console_name[0] ? snapshot->console_name : "Not set");
+    text_at(LEFT + 15, 177, 120, UI_FONT_BODY, muted, "Hostname");
+    text_right(LEFT + 140, 177, w - 155, UI_FONT_BODY,
+               snapshot->hostname[0] ? accent : muted,
+               snapshot->hostname[0] ? snapshot->hostname : "Not set");
+
+    /* Network card (IP, MAC, status) */
     const bool connected = snapshot->has_address && (!snapshot->modem || snapshot->modem_connected);
     const char *network = snapshot->modem ? "DreamPi modem" :
         snapshot->ethernet ? "Ethernet adapter" : "Network";
     const char *state = connected ? "Ready" : snapshot->waiting_to_dial ? "Ready to dial" :
         snapshot->modem && snapshot->modem_connected ? "Connecting" :
         snapshot->ethernet ? "No IP address" : "Unavailable";
-    connection_card(114, 134, network, state, connected ? green : muted);
+    card(LEFT, 216, w, 94, false);
+    text_at(LEFT + 15, 221, 300, UI_FONT_BODY, primary, network);
+    text_right(RIGHT - 190, 224, 175, UI_FONT_SMALL, connected ? green : muted, state);
+    box(LEFT + 15, 248, w - 30, 1, border);
     if(connected) {
+        bool has_lan_ip = snapshot->lan_ip[0] && strcmp(snapshot->lan_ip, snapshot->ip) != 0;
+        bool dreampi_nat_only = snapshot->modem && !snapshot->lan_ip[0] &&
+            strncmp(snapshot->ip, "10.", 3) == 0;
         char address[64];
-        snprintf(address, sizeof(address), "IP address   %s", snapshot->ip);
-        text_at(LEFT + 15, 174, RIGHT - LEFT - 30, UI_FONT_BODY, accent, address);
-        text_at(LEFT + 15, 206, RIGHT - LEFT - 30, UI_FONT_SMALL, muted,
-                snapshot->modem ? "Use --host with this IP address (TCP 17421)." :
+        snprintf(address, sizeof(address), "%s  %s",
+                 dreampi_nat_only ? "PPP" : "IP",
+                 has_lan_ip ? snapshot->lan_ip : snapshot->ip);
+        bool has_right = snapshot->mac[0] || has_lan_ip;
+        text_at(LEFT + 15, 253, has_right ? 250 : w - 30, UI_FONT_BODY, accent, address);
+        if(snapshot->mac[0]) {
+            char mac_line[32];
+            snprintf(mac_line, sizeof(mac_line), "MAC  %s", snapshot->mac);
+            text_right(LEFT + 270, 256, w - 285, UI_FONT_SMALL, muted, mac_line);
+        } else if(has_lan_ip) {
+            char ppp_line[32];
+            snprintf(ppp_line, sizeof(ppp_line), "PPP  %s", snapshot->ip);
+            text_right(LEFT + 270, 256, w - 285, UI_FONT_SMALL, muted, ppp_line);
+        }
+        text_at(LEFT + 15, 283, w - 30, UI_FONT_SMALL, muted,
+                dreampi_nat_only ? "Auto-discover on LAN or connect to DreamPi LAN IP (usually .98)." :
                                    "Discover on LAN or use --host (TCP 17421).");
     } else {
         const char *network_hint = snapshot->waiting_to_dial ? "Press A to dial DreamPi." :
@@ -1306,20 +1346,27 @@ static void draw_connection(const struct receiver_ui_snapshot *snapshot) {
             snapshot->modem ? "Restart DreamPilot to dial again." :
             snapshot->ethernet ? "Check the network link and DHCP." :
                                  "Connect a network adapter or a modem and restart.";
-        text_wrap(LEFT + 15, 174, RIGHT - LEFT - 30, 2, UI_FONT_BODY, muted, network_hint);
+        if(snapshot->mac[0]) {
+            text_at(LEFT + 15, 253, w - 30, UI_FONT_BODY, muted, network_hint);
+            char mac_line[32];
+            snprintf(mac_line, sizeof(mac_line), "MAC  %s", snapshot->mac);
+            text_at(LEFT + 15, 283, w - 30, UI_FONT_SMALL, muted, mac_line);
+        } else {
+            text_wrap(LEFT + 15, 253, w - 30, 2, UI_FONT_BODY, muted, network_hint);
+        }
     }
 
-    connection_card(258, 134, "Serial", snapshot->serial ? "Ready" :
-                    snapshot->serial_in_use ? "In use" : "Unavailable",
-                    snapshot->serial ? green : muted);
-    text_at(LEFT + 15, 318, RIGHT - LEFT - 30, UI_FONT_BODY,
+    /* Serial card */
+    card(LEFT, 318, w, 74, false);
+    text_at(LEFT + 15, 323, 240, UI_FONT_BODY, primary, "Serial");
+    text_right(RIGHT - 190, 326, 175, UI_FONT_SMALL, snapshot->serial ? green : muted,
+               snapshot->serial ? "Ready" : snapshot->serial_in_use ? "In use" : "Unavailable");
+    box(LEFT + 15, 350, w - 30, 1, border);
+    text_at(LEFT + 15, 357, w - 30, UI_FONT_SMALL,
             snapshot->serial ? primary : muted,
-            snapshot->serial ? "57600 baud (8N1) / Rear serial port" :
+            snapshot->serial ? "57600 baud (8N1) / Rear serial port (auto-discover or --serial)" :
             snapshot->serial_in_use ? "Serial port reserved by dcload-serial." :
                                       "Serial transport unavailable.");
-    if(snapshot->serial)
-        text_at(LEFT + 15, 348, RIGHT - LEFT - 30, UI_FONT_SMALL, muted,
-                "Automatic USB coder's cable discovery or --serial.");
 }
 
 static void zone_region_name(struct receiver_ui_zone_group group, char *out, size_t size) {
@@ -1402,20 +1449,25 @@ static void system_row(int y, const char *label, const char *value,
                        uint16_t value_color, bool active, bool destructive) {
     const int w = RIGHT - LEFT;
     if(active) {
-        rounded_box(LEFT + 6, y, w - 12, 27, selection);
+        rounded_box(LEFT + 6, y, w - 22, 27, selection);
         box(LEFT + 6, y + 4, 3, 19, accent);
     }
     uint16_t label_color = destructive ? amber : (active ? primary : muted);
-    text_at(LEFT + 16, y + 1, 224, UI_FONT_BODY, label_color, label);
+    text_at(LEFT + 16, y + 1, 210, UI_FONT_BODY, label_color, label);
     if(value && value[0])
-        text_right(LEFT + 240, y + 1, w - 256, UI_FONT_BODY, value_color, value);
+        text_right(LEFT + 228, y + 1, w - 252, UI_FONT_BODY, value_color, value);
 }
 
 static void draw_system_overview(const struct receiver_ui *ui,
                                  const struct receiver_ui_snapshot *snapshot) {
     const int w = RIGHT - LEFT;
     card(LEFT, 114, w, 278, false);
-    text_at(LEFT + 14, 120, w - 28, UI_FONT_BODY, primary, "System");
+    text_at(LEFT + 14, 120, 180, UI_FONT_BODY, primary, "System");
+    if(snapshot->console_id[0]) {
+        char cid[32];
+        snprintf(cid, sizeof(cid), "ID %s", snapshot->console_id);
+        text_right(LEFT + 200, 123, w - 216, UI_FONT_SMALL, muted, cid);
+    }
     box(LEFT + 8, 147, w - 16, 1, border);
 
     const char *clock_mode = "NTP / Offline";
@@ -1427,8 +1479,6 @@ static void draw_system_overview(const struct receiver_ui *ui,
         case CLOCK_RETRYING: clock_mode = "NTP / Retrying"; clock_color = amber; break;
         case CLOCK_SYNCED: clock_mode = "NTP / Synchronized"; clock_color = green; break;
     }
-    system_row(150, "Clock sync", clock_mode, clock_color,
-               ui->system_selected == UI_SYSTEM_CLOCK_MODE, false);
 
     char date_time[32];
     if(snapshot->local_time.valid)
@@ -1439,13 +1489,8 @@ static void draw_system_overview(const struct receiver_ui *ui,
     else
         snprintf(date_time, sizeof(date_time), "%s",
                  snapshot->clock[0] ? snapshot->clock : "--:--");
-    system_row(178, "Date & time", date_time, snapshot->local_time.valid ? primary : muted,
-               ui->system_selected == UI_SYSTEM_DATE_TIME, false);
 
     const char *zone = receiver_zone_name(snapshot->timezone);
-    system_row(206, "Time zone", zone ? zone : "UTC",
-               snapshot->ntp_enabled ? accent : muted,
-               ui->system_selected == UI_SYSTEM_TIMEZONE, false);
 
     const char *checkpoint_value = "Off";
     uint16_t checkpoint_color = muted;
@@ -1469,29 +1514,132 @@ static void draw_system_overview(const struct receiver_ui *ui,
                 checkpoint_value = "On / Update failed"; checkpoint_color = amber; break;
         }
     }
-    system_row(234, "BIOS checkpoint", checkpoint_value, checkpoint_color,
-               ui->system_selected == UI_SYSTEM_CHECKPOINT, false);
-
-    box(LEFT + 14, 264, w - 28, 1, border);
 
     const bool sys_ok = snapshot->system_settings_available;
-    system_row(269, "Language",
-               sys_ok ? receiver_ui_language_name(snapshot->system_settings.language) : "Unavailable",
-               sys_ok ? primary : muted,
-               ui->system_selected == UI_SYSTEM_LANGUAGE_ITEM, false);
-    system_row(297, "Audio output",
-               sys_ok ? (snapshot->system_settings.stereo ? "Stereo" : "Mono") : "Unavailable",
-               sys_ok ? primary : muted,
-               ui->system_selected == UI_SYSTEM_AUDIO, false);
-    system_row(325, "Auto start",
-               sys_ok ? (snapshot->system_settings.autostart ? "On" : "Off") : "Unavailable",
-               sys_ok ? primary : muted,
-               ui->system_selected == UI_SYSTEM_AUTOSTART, false);
+    const size_t scroll = ui->system_scroll;
+    for(size_t row = 0; row < RECEIVER_UI_SYSTEM_ROWS && scroll + row < UI_SYSTEM_ITEM_COUNT; ++row) {
+        size_t item = scroll + row;
+        int y = 150 + (int)row * 29;
+        bool active = item == ui->system_selected;
+        switch(item) {
+            case UI_SYSTEM_CONSOLE_NAME:
+                system_row(y, "Console name",
+                           snapshot->console_name[0] ? snapshot->console_name : "Not set",
+                           snapshot->console_name[0] ? primary : muted, active, false);
+                break;
+            case UI_SYSTEM_HOSTNAME:
+                system_row(y, "Hostname",
+                           snapshot->hostname[0] ? snapshot->hostname : "Not set",
+                           snapshot->hostname[0] ? accent : muted, active, false);
+                break;
+            case UI_SYSTEM_CLOCK_MODE:
+                system_row(y, "Clock sync", clock_mode, clock_color, active, false);
+                break;
+            case UI_SYSTEM_DATE_TIME:
+                system_row(y, "Date & time", date_time,
+                           snapshot->local_time.valid ? primary : muted, active, false);
+                break;
+            case UI_SYSTEM_TIMEZONE:
+                system_row(y, "Time zone", zone ? zone : "UTC",
+                           snapshot->ntp_enabled ? accent : muted, active, false);
+                break;
+            case UI_SYSTEM_CHECKPOINT:
+                system_row(y, "BIOS checkpoint", checkpoint_value, checkpoint_color, active, false);
+                break;
+            case UI_SYSTEM_LANGUAGE_ITEM:
+                system_row(y, "Language",
+                           sys_ok ? receiver_ui_language_name(snapshot->system_settings.language) : "Unavailable",
+                           sys_ok ? primary : muted, active, false);
+                break;
+            case UI_SYSTEM_AUDIO:
+                system_row(y, "Audio output",
+                           sys_ok ? (snapshot->system_settings.stereo ? "Stereo" : "Mono") : "Unavailable",
+                           sys_ok ? primary : muted, active, false);
+                break;
+            case UI_SYSTEM_AUTOSTART:
+                system_row(y, "Auto start",
+                           sys_ok ? (snapshot->system_settings.autostart ? "On" : "Off") : "Unavailable",
+                           sys_ok ? primary : muted, active, false);
+                break;
+            case UI_SYSTEM_EXIT_BIOS:
+                system_row(y, "Exit to Dreamcast BIOS", NULL, amber, active, true);
+                break;
+        }
+    }
+    scrollbar(RIGHT - 11, 151, 231, scroll, UI_SYSTEM_ITEM_COUNT, RECEIVER_UI_SYSTEM_ROWS);
+}
 
-    box(LEFT + 14, 355, w - 28, 1, border);
+static void draw_text_editor(const struct receiver_ui *ui,
+                             const struct receiver_ui_snapshot *snapshot) {
+    const int w = RIGHT - LEFT;
+    const size_t max_len = ui->text_edit_hostname ? RECEIVER_HOSTNAME_MAX : RECEIVER_NAME_MAX;
+    card(LEFT, 114, w, 278, false);
+    text_at(LEFT + 14, 120, 260, UI_FONT_BODY, primary,
+            ui->text_edit_hostname ? "System / Hostname" : "System / Console name");
+    char meta[48];
+    if(snapshot->keyboard_connected)
+        snprintf(meta, sizeof(meta), "Keyboard ready  ·  %u/%u",
+                 (unsigned)ui->text_edit_len, (unsigned)max_len);
+    else
+        snprintf(meta, sizeof(meta), "%u / %u",
+                 (unsigned)ui->text_edit_len, (unsigned)max_len);
+    text_right(LEFT + 280, 123, w - 294, UI_FONT_SMALL,
+               snapshot->keyboard_connected ? green : muted, meta);
+    box(LEFT + 8, 147, w - 16, 1, border);
 
-    system_row(360, "Exit to Dreamcast BIOS", NULL, amber,
-               ui->system_selected == UI_SYSTEM_EXIT_BIOS, true);
+    /* Text input field with cursor caret */
+    const int input_x = LEFT + 14, input_y = 154, input_w = w - 28, input_h = 34;
+    rounded_box(input_x, input_y, input_w, input_h, accent);
+    rounded_box(input_x + 1, input_y + 1, input_w - 2, input_h - 2, background);
+    if(ui->text_edit_len > 0)
+        text_at(input_x + 10, input_y + 5, input_w - 20, UI_FONT_BODY, primary, ui->text_edit);
+    else
+        text_at(input_x + 10, input_y + 5, input_w - 20, UI_FONT_BODY, muted,
+                "(empty clears saved value)");
+    char prefix[RECEIVER_NAME_MAX + 1];
+    size_t cursor = ui->text_edit_cursor <= ui->text_edit_len ? ui->text_edit_cursor : ui->text_edit_len;
+    memcpy(prefix, ui->text_edit, cursor);
+    prefix[cursor] = '\0';
+    int caret_x = input_x + 10 + receiver_font_width(UI_FONT_BODY, prefix);
+    if(caret_x > input_x + input_w - 8)
+        caret_x = input_x + input_w - 8;
+    box(caret_x, input_y + 6, 2, 22, accent);
+
+    if(ui->text_edit_error[0])
+        text_at(input_x, 191, input_w, UI_FONT_SMALL, amber, ui->text_edit_error);
+    else
+        text_at(input_x, 191, input_w, UI_FONT_SMALL, muted,
+                ui->text_edit_hostname ? "Stored in ISP flash 0xE0 (letters, digits, - . _)" :
+                                         "Stored in game settings flash (partition 3)");
+
+    /* On-screen keyboard (rows 0..3 character keys, row 4 action bar) */
+    const int grid_x = LEFT + 14;
+    const int grid_w = w - 28;
+    for(unsigned row = 0; row < 5; ++row) {
+        unsigned cols = receiver_ui_osk_row_len(ui->text_edit_hostname, row);
+        if(!cols)
+            continue;
+        int y = 214 + (int)row * 34;
+        int gap = 4;
+        int cell_w = (grid_w - (int)(cols - 1) * gap) / (int)cols;
+        int total_w = (int)cols * cell_w + (int)(cols - 1) * gap;
+        int start_x = grid_x + (grid_w - total_w) / 2;
+        for(unsigned col = 0; col < cols; ++col) {
+            int x = start_x + (int)col * (cell_w + gap);
+            bool active = ui->osk_row == row && ui->osk_col == col;
+            bool is_save = row == 4 && col + 1 == cols;
+            uint16_t edge = active ? accent : is_save ? green : border;
+            uint16_t fill = active ? selection : background;
+            rounded_box(x, y, cell_w, 30, edge);
+            rounded_box(x + (active ? 2 : 1), y + (active ? 2 : 1),
+                        cell_w - (active ? 4 : 2), 30 - (active ? 4 : 2), fill);
+            char scratch[8];
+            const char *label = receiver_ui_osk_label(ui->text_edit_hostname, ui->osk_page,
+                                                      row, col, scratch);
+            uint16_t color = is_save && !active ? green : primary;
+            text_center(x, y + 3, cell_w, row == 4 ? UI_FONT_SMALL : UI_FONT_BODY, color, label);
+        }
+    }
 }
 
 static void clock_field_box(int x, int w, const char *label, const char *value, bool active) {
@@ -1570,6 +1718,7 @@ static void draw_bios_confirm(void) {
 static void draw_system(const struct receiver_ui *ui, const struct receiver_ui_snapshot *snapshot) {
     switch(ui->system_view) {
         case UI_SYSTEM_OVERVIEW: draw_system_overview(ui, snapshot); break;
+        case UI_SYSTEM_TEXT_EDIT: draw_text_editor(ui, snapshot); break;
         case UI_SYSTEM_CLOCK_EDIT: draw_clock_editor(ui, snapshot); break;
         case UI_SYSTEM_ZONE_REGIONS:
         case UI_SYSTEM_ZONE_CITIES: draw_zone_picker(ui, snapshot); break;
@@ -1763,6 +1912,14 @@ static void footer(const struct receiver_ui *ui, const struct receiver_ui_snapsh
                     control(x, "D-pad", "Browse");
                     break;
                 }
+                case UI_SYSTEM_TEXT_EDIT:
+                    x = control(x, "A", "Type");
+                    x = control(x, "X", "Bksp");
+                    x = control(x, "Y", ui->text_edit_hostname ? "Case" : "Space");
+                    x = control(x, "L/R", "Cursor");
+                    x = control(x, "Start", "Save");
+                    control(x, "B", "Cancel");
+                    break;
                 case UI_SYSTEM_CLOCK_EDIT:
                     x = control(x, "A", "Apply");
                     x = control(x, "B", "Cancel");
@@ -1852,12 +2009,20 @@ static bool same_view(const struct receiver_ui *ui) {
     if(ui->tab == UI_TAB_SYSTEM)
         return last_ui.system_view == ui->system_view &&
                last_ui.system_selected == ui->system_selected &&
+               last_ui.system_scroll == ui->system_scroll &&
                last_ui.zone_region == ui->zone_region && last_ui.zone_region_scroll == ui->zone_region_scroll &&
                last_ui.zone_selected == ui->zone_selected && last_ui.zone_scroll == ui->zone_scroll &&
                last_ui.zone_offset_minutes == ui->zone_offset_minutes &&
                last_ui.clock_field == ui->clock_field &&
                !memcmp(&last_ui.clock_edit, &ui->clock_edit, sizeof(ui->clock_edit)) &&
-               last_ui.language_selected == ui->language_selected;
+               last_ui.language_selected == ui->language_selected &&
+               last_ui.text_edit_hostname == ui->text_edit_hostname &&
+               last_ui.text_edit_len == ui->text_edit_len &&
+               last_ui.text_edit_cursor == ui->text_edit_cursor &&
+               last_ui.osk_row == ui->osk_row && last_ui.osk_col == ui->osk_col &&
+               last_ui.osk_page == ui->osk_page &&
+               !strcmp(last_ui.text_edit, ui->text_edit) &&
+               !strcmp(last_ui.text_edit_error, ui->text_edit_error);
     if(last_ui.games_view != ui->games_view || last_ui.filter != ui->filter)
         return false;
     if(ui->games_view == UI_GAMES_COLLECTIONS)

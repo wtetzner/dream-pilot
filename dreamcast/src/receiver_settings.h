@@ -49,6 +49,8 @@ enum {
        backward adjustments always write immediately so the BIOS never sees
        the RTC earlier than its stored checkpoint. */
     RECEIVER_CHECKPOINT_REFRESH_SECONDS = 14 * 24 * 60 * 60,
+    RECEIVER_NAME_MAX = 32,
+    RECEIVER_HOSTNAME_MAX = 23,
 };
 
 /* Refresh the BIOS system settings timestamp in partition 2 when the clock
@@ -62,5 +64,19 @@ enum receiver_settings_status receiver_settings_save_checkpoint(int64_t local_un
 enum receiver_settings_status receiver_settings_load_system(struct receiver_system_settings *settings);
 enum receiver_settings_status receiver_settings_save_system(const struct receiver_system_settings *settings);
 const char *receiver_settings_system_error(enum receiver_settings_status status);
+
+/* Validate and persist DreamPilot's console display name in partition 3
+   (FLASHROM_PT_SETTINGS, DREAMPILOT slot block 2). An empty string clears it. */
+bool receiver_settings_valid_name(const char *name);
+enum receiver_settings_status receiver_settings_load_name(char *out, size_t size);
+enum receiver_settings_status receiver_settings_save_name(const char *name);
+const char *receiver_settings_name_error(enum receiver_settings_status status);
+
+/* Validate and persist the Sega / KOS ISP hostname in partition 2
+   (FLASHROM_B1_IP_SETTINGS, block 0xE0), preserving all IP settings. */
+bool receiver_settings_valid_hostname(const char *hostname);
+enum receiver_settings_status receiver_settings_load_hostname(char *out, size_t size);
+enum receiver_settings_status receiver_settings_save_hostname(const char *hostname);
+const char *receiver_settings_hostname_error(enum receiver_settings_status status);
 
 #endif

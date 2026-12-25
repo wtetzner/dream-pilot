@@ -14,6 +14,7 @@ enum {
     RECEIVER_UI_ZONE_ROWS = 8,
     RECEIVER_UI_ZONE_FIXED = 1,
     RECEIVER_UI_VMU_ROWS = 6,
+    RECEIVER_UI_SYSTEM_ROWS = 8,
     RECEIVER_UI_SPINNER_STEPS = 34,
     UI_FILTER_ALL = 0,
     UI_FILTER_FAVORITES = 1,
@@ -61,6 +62,7 @@ enum receiver_ui_vmu_view {
 
 enum receiver_ui_system_view {
     UI_SYSTEM_OVERVIEW,
+    UI_SYSTEM_TEXT_EDIT,
     UI_SYSTEM_CLOCK_EDIT,
     UI_SYSTEM_ZONE_REGIONS,
     UI_SYSTEM_ZONE_CITIES,
@@ -70,15 +72,31 @@ enum receiver_ui_system_view {
 };
 
 enum receiver_ui_system_item {
-    UI_SYSTEM_CLOCK_MODE = 0,
-    UI_SYSTEM_DATE_TIME = 1,
-    UI_SYSTEM_TIMEZONE = 2,
-    UI_SYSTEM_CHECKPOINT = 3,
-    UI_SYSTEM_LANGUAGE_ITEM = 4,
-    UI_SYSTEM_AUDIO = 5,
-    UI_SYSTEM_AUTOSTART = 6,
-    UI_SYSTEM_EXIT_BIOS = 7,
-    UI_SYSTEM_ITEM_COUNT = 8,
+    UI_SYSTEM_CONSOLE_NAME = 0,
+    UI_SYSTEM_HOSTNAME = 1,
+    UI_SYSTEM_CLOCK_MODE = 2,
+    UI_SYSTEM_DATE_TIME = 3,
+    UI_SYSTEM_TIMEZONE = 4,
+    UI_SYSTEM_CHECKPOINT = 5,
+    UI_SYSTEM_LANGUAGE_ITEM = 6,
+    UI_SYSTEM_AUDIO = 7,
+    UI_SYSTEM_AUTOSTART = 8,
+    UI_SYSTEM_EXIT_BIOS = 9,
+    UI_SYSTEM_ITEM_COUNT = 10,
+};
+
+enum receiver_ui_key {
+    UI_KEY_NONE = 0,
+    UI_KEY_CHAR,
+    UI_KEY_BACKSPACE,
+    UI_KEY_DELETE,
+    UI_KEY_LEFT,
+    UI_KEY_RIGHT,
+    UI_KEY_HOME,
+    UI_KEY_END,
+    UI_KEY_ENTER,
+    UI_KEY_ESCAPE,
+    UI_KEY_CLEAR,
 };
 
 struct receiver_ui_zone_group {
@@ -102,6 +120,8 @@ enum receiver_ui_action {
     UI_ACTION_SYSTEM_LANGUAGE,
     UI_ACTION_SYSTEM_AUDIO,
     UI_ACTION_SYSTEM_AUTOSTART,
+    UI_ACTION_CONSOLE_NAME,
+    UI_ACTION_HOSTNAME,
     UI_ACTION_EXIT_BIOS,
 };
 
@@ -122,6 +142,7 @@ struct receiver_ui_event {
     struct target_appearance appearance;
     bool clear_icondata;
     struct receiver_clock_time clock_time;
+    char text[RECEIVER_NAME_MAX + 1];
 };
 
 struct receiver_ui {
@@ -155,12 +176,17 @@ struct receiver_ui {
     enum receiver_ui_action vmu_pending;
     char vmu_notice[128];
     enum receiver_ui_system_view system_view;
-    size_t system_selected;
+    size_t system_selected, system_scroll;
     size_t zone_region, zone_region_scroll, zone_selected, zone_scroll;
     int zone_offset_minutes;
     unsigned clock_field;
     struct receiver_clock_time clock_edit;
     unsigned language_selected;
+    bool text_edit_hostname;
+    char text_edit[RECEIVER_NAME_MAX + 1];
+    size_t text_edit_len, text_edit_cursor;
+    unsigned osk_row, osk_col, osk_page;
+    char text_edit_error[80];
     unsigned previous_buttons, repeat_buttons;
     uint64_t repeat_at;
 };
@@ -173,11 +199,16 @@ struct receiver_ui_slot {
 struct receiver_ui_snapshot {
     struct receiver_ui_slot slots[4][2];
     bool modem, ethernet, waiting_to_dial, serial, serial_in_use;
-    bool has_address, modem_connected, busy;
+    bool has_address, modem_connected, busy, keyboard_connected;
     unsigned launch_slot;
     bool launch_ready;
     unsigned launch_spinner_phase;
     char ip[16];
+    char lan_ip[16];
+    char mac[18];
+    char console_id[17];
+    char console_name[RECEIVER_NAME_MAX + 1];
+    char hostname[RECEIVER_HOSTNAME_MAX + 1];
     char clock[6];
     struct receiver_clock_time local_time;
     unsigned timezone;
@@ -197,6 +228,11 @@ void receiver_ui_init(struct receiver_ui *ui, bool has_games, bool native_catalo
 struct receiver_ui_event receiver_ui_update(struct receiver_ui *ui, unsigned buttons,
     uint64_t now_ms, bool waiting_to_dial, bool busy, bool launching,
     const struct receiver_ui_snapshot *snapshot);
+struct receiver_ui_event receiver_ui_key_event(struct receiver_ui *ui,
+    enum receiver_ui_key key, char ch, bool busy);
+unsigned receiver_ui_osk_row_len(bool hostname, unsigned row);
+const char *receiver_ui_osk_label(bool hostname, unsigned page, unsigned row,
+                                  unsigned col, char scratch[8]);
 /* Copy the selection for a VMU_MANAGE event before starting asynchronous work. */
 size_t receiver_ui_vmu_files(const struct receiver_ui *ui, struct target_file *out);
 /* Apply a result on the UI thread. A completed mutation can include a refreshed

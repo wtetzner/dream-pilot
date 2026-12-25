@@ -5,6 +5,7 @@ use iced::advanced::renderer::{self, Quad};
 use iced::advanced::widget::Tree;
 use iced::advanced::Widget;
 use iced::{mouse, Border, Color, Element, Length, Rectangle, Shadow, Size};
+use std::sync::OnceLock;
 
 pub(super) const VMU_SHELL_W: u32 = 48;
 pub(super) const VMU_SHELL_H: u32 = 74;
@@ -608,6 +609,151 @@ where
     }
 }
 
+const ICON_GRID: usize = 32;
+
+fn point_in_triangle(px: f32, py: f32, a: (f32, f32), b: (f32, f32), c: (f32, f32)) -> bool {
+    let cross = |u: (f32, f32), v: (f32, f32)| (px - v.0) * (u.1 - v.1) - (u.0 - v.0) * (py - v.1);
+    let d1 = cross(a, b);
+    let d2 = cross(b, c);
+    let d3 = cross(c, a);
+    let has_neg = d1 < 0.0 || d2 < 0.0 || d3 < 0.0;
+    let has_pos = d1 > 0.0 || d2 > 0.0 || d3 > 0.0;
+    !(has_neg && has_pos)
+}
+
+fn refresh_icon_mask() -> &'static [u8; ICON_GRID * ICON_GRID] {
+    static MASK: OnceLock<[u8; ICON_GRID * ICON_GRID]> = OnceLock::new();
+    MASK.get_or_init(|| {
+        let mut out = [0u8; ICON_GRID * ICON_GRID];
+        let cx = 15.5f32;
+        let cy = 15.5f32;
+        let r_mid = 10.2f32;
+        let half_w = 1.9f32;
+        // Clockwise arc from +28° around bottom/left/top to -42° (screen +y down).
+        let gap_start = -42.0f32.to_radians();
+        let gap_end = 28.0f32.to_radians();
+
+        // Rounded start cap at +28°.
+        let cap_x = cx + r_mid * gap_end.cos();
+        let cap_y = cy + r_mid * gap_end.sin();
+
+        // Arrowhead at the -42° end pointing clockwise.
+        let end_x = cx + r_mid * gap_start.cos();
+        let end_y = cy + r_mid * gap_start.sin();
+        let tx = -gap_start.sin();
+        let ty = gap_start.cos();
+        let nx = gap_start.cos();
+        let ny = gap_start.sin();
+        let tip = (end_x + 4.4 * tx, end_y + 4.4 * ty);
+        let wing_out = (end_x - 1.6 * tx + 4.5 * nx, end_y - 1.6 * ty + 4.5 * ny);
+        let wing_in = (end_x - 1.6 * tx - 4.5 * nx, end_y - 1.6 * ty - 4.5 * ny);
+
+        for y in 0..ICON_GRID {
+            for x in 0..ICON_GRID {
+                let mut hits = 0u32;
+                for sy in 0..4 {
+                    for sx in 0..4 {
+                        let px = x as f32 + (sx as f32 + 0.5) * 0.25;
+                        let py = y as f32 + (sy as f32 + 0.5) * 0.25;
+                        let dx = px - cx;
+                        let dy = py - cy;
+                        let r = dx.hypot(dy);
+                        let angle = dy.atan2(dx);
+                        let on_arc =
+                            (r - r_mid).abs() <= half_w && !(angle > gap_start && angle < gap_end);
+                        let on_cap = (px - cap_x).hypot(py - cap_y) <= half_w;
+                        let on_arrow = point_in_triangle(px, py, tip, wing_out, wing_in);
+                        if on_arc || on_cap || on_arrow {
+                            hits += 1;
+                        }
+                    }
+                }
+                out[y * ICON_GRID + x] = ((hits * 255 + 8) / 16) as u8;
+            }
+        }
+        out
+    })
+}
+
+struct RefreshIcon {
+    size: f32,
+}
+
+impl<Message, Theme, Renderer> Widget<Message, Theme, Renderer> for RefreshIcon
+where
+    Renderer: renderer::Renderer,
+{
+    fn size(&self) -> Size<Length> {
+        Size::new(Length::Fixed(self.size), Length::Fixed(self.size))
+    }
+
+    fn layout(
+        &mut self,
+        _tree: &mut Tree,
+        _renderer: &Renderer,
+        limits: &layout::Limits,
+    ) -> layout::Node {
+        layout::Node::new(limits.resolve(
+            Length::Fixed(self.size),
+            Length::Fixed(self.size),
+            Size::new(self.size, self.size),
+        ))
+    }
+
+    fn draw(
+        &self,
+        _tree: &Tree,
+        renderer: &mut Renderer,
+        _theme: &Theme,
+        style: &renderer::Style,
+        layout: Layout<'_>,
+        _cursor: mouse::Cursor,
+        _viewport: &Rectangle,
+    ) {
+        let bounds = layout.bounds();
+        let mask = refresh_icon_mask();
+        let cell = self.size / ICON_GRID as f32;
+        let base = style.text_color;
+
+        for y in 0..ICON_GRID {
+            let mut x = 0usize;
+            while x < ICON_GRID {
+                let alpha = mask[y * ICON_GRID + x];
+                if alpha == 0 {
+                    x += 1;
+                    continue;
+                }
+                let mut end = x + 1;
+                while end < ICON_GRID && mask[y * ICON_GRID + end] == alpha {
+                    end += 1;
+                }
+                renderer.fill_quad(
+                    Quad {
+                        bounds: Rectangle {
+                            x: bounds.x + x as f32 * cell,
+                            y: bounds.y + y as f32 * cell,
+                            width: (end - x) as f32 * cell,
+                            height: cell,
+                        },
+                        border: Border::default(),
+                        shadow: Shadow::default(),
+                        snap: false,
+                    },
+                    Color {
+                        a: base.a * (alpha as f32 / 255.0),
+                        ..base
+                    },
+                );
+                x = end;
+            }
+        }
+    }
+}
+
+pub(super) fn refresh_icon<'a, Message: 'a>(size: f32) -> Element<'a, Message> {
+    Element::new(RefreshIcon { size })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -691,5 +837,18 @@ mod tests {
         // Warning shell draws amber '?' inside the LCD while empty shell leaves LCD dark.
         assert_eq!(px(&empty, 8 + 11 + 2, 17 + 9), [18, 24, 34, 255]);
         assert_eq!(px(&warn, 8 + 11 + 2, 17 + 9), [237, 192, 114, 255]);
+    }
+
+    #[test]
+    fn renders_circular_refresh_icon_with_gap_and_arrowhead() {
+        let mask = refresh_icon_mask();
+        // Center is hollow.
+        assert_eq!(mask[15 * ICON_GRID + 15], 0);
+        // Left side of circle is solid.
+        assert_eq!(mask[15 * ICON_GRID + 5], 255);
+        // Right gap (3 o'clock) is open.
+        assert_eq!(mask[15 * ICON_GRID + 26], 0);
+        // Upper-right arrowhead region is filled.
+        assert!(mask[9 * ICON_GRID + 24] > 0);
     }
 }

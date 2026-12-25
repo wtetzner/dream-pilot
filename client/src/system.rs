@@ -5,6 +5,43 @@ use std::io::BufRead;
 
 pub(super) const MIN_YEAR: u16 = 1970;
 pub(super) const MAX_YEAR: u16 = 2085;
+pub(super) const MAX_NAME_LEN: usize = 32;
+pub(super) const MAX_HOSTNAME_LEN: usize = 23;
+
+pub(super) fn validate_console_name(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.len() > MAX_NAME_LEN {
+        return Err(format!(
+            "console name must be at most {MAX_NAME_LEN} characters"
+        ));
+    }
+    if !trimmed.bytes().all(|b| (0x20..=0x7e).contains(&b)) {
+        return Err("console name must contain printable ASCII characters only".into());
+    }
+    Ok(trimmed.to_owned())
+}
+
+pub(super) fn validate_hostname(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(String::new());
+    }
+    if trimmed.len() > MAX_HOSTNAME_LEN {
+        return Err(format!(
+            "hostname must be at most {MAX_HOSTNAME_LEN} characters"
+        ));
+    }
+    if trimmed.starts_with(['-', '.']) || trimmed.ends_with(['-', '.']) {
+        return Err("hostname cannot start or end with '-' or '.'".into());
+    }
+    if !trimmed
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_'))
+    {
+        return Err("hostname may contain only letters, digits, '-', '.', and '_'".into());
+    }
+    Ok(trimmed.to_owned())
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum NetworkKind {
@@ -309,6 +346,10 @@ impl fmt::Display for LocalDateTime {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct SystemState {
     pub receiver_id: Option<[u8; 8]>,
+    pub console_id: Option<u64>,
+    pub mac: Option<String>,
+    pub name: Option<String>,
+    pub hostname: Option<String>,
     pub network: NetworkKind,
     pub net_ready: bool,
     pub waiting_dial: bool,
@@ -364,8 +405,35 @@ fn decode_hex_id(hex: &str) -> Option<[u8; 8]> {
     Some(out)
 }
 
+fn percent_decode(value: &str) -> Result<String, String> {
+    let bytes = value.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if i + 2 >= bytes.len() {
+                return Err("Dreamcast returned an invalid percent-encoded field".into());
+            }
+            let hex = std::str::from_utf8(&bytes[i + 1..i + 3])
+                .map_err(|_| "Dreamcast returned invalid UTF-8")?;
+            let byte = u8::from_str_radix(hex, 16)
+                .map_err(|_| "Dreamcast returned an invalid percent-encoded field")?;
+            out.push(byte);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).map_err(|_| "Dreamcast returned invalid UTF-8".into())
+}
+
 fn parse_system_state(line: &str) -> Result<SystemState, String> {
     let mut receiver_id = None;
+    let mut console_id = None;
+    let mut mac = None;
+    let mut name = None;
+    let mut hostname = None;
     let mut network = None;
     let mut net_ready = false;
     let mut waiting_dial = false;
@@ -390,6 +458,32 @@ fn parse_system_state(line: &str) -> Result<SystemState, String> {
         };
         match key {
             "id" => receiver_id = decode_hex_id(value),
+            "cid" => {
+                if value.len() == 16 && value.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    if let Ok(parsed) = u64::from_str_radix(value, 16) {
+                        if parsed != 0 && parsed != u64::MAX {
+                            console_id = Some(parsed);
+                        }
+                    }
+                }
+            }
+            "mac" => {
+                if !value.is_empty() && value != "none" {
+                    mac = Some(value.to_ascii_uppercase());
+                }
+            }
+            "name" => {
+                let decoded = percent_decode(value)?;
+                if !decoded.is_empty() {
+                    name = Some(decoded);
+                }
+            }
+            "host" => {
+                let decoded = percent_decode(value)?;
+                if !decoded.is_empty() {
+                    hostname = Some(decoded);
+                }
+            }
             "net" => {
                 network = Some(match value {
                     "ethernet" => NetworkKind::Ethernet,
@@ -468,6 +562,10 @@ fn parse_system_state(line: &str) -> Result<SystemState, String> {
 
     Ok(SystemState {
         receiver_id,
+        console_id,
+        mac,
+        name,
+        hostname,
         network: network.ok_or("Dreamcast returned an incomplete system status")?,
         net_ready,
         waiting_dial,
@@ -543,6 +641,24 @@ pub(super) fn set_autostart(
         receiver.connect()?,
         &system_request(5, &[u8::from(autostart)]),
     )?;
+    read_system_reply(input)
+}
+
+pub(super) fn set_name(receiver: &mut Endpoint, raw: &str) -> Result<SystemState, String> {
+    let name = validate_console_name(raw)?;
+    let mut req = Vec::with_capacity(HEADER_SIZE + name.len());
+    req.extend_from_slice(&system_request(7, &[name.len() as u8]));
+    req.extend_from_slice(name.as_bytes());
+    let input = files::send_request(receiver.connect()?, &req)?;
+    read_system_reply(input)
+}
+
+pub(super) fn set_hostname(receiver: &mut Endpoint, raw: &str) -> Result<SystemState, String> {
+    let host = validate_hostname(raw)?;
+    let mut req = Vec::with_capacity(HEADER_SIZE + host.len());
+    req.extend_from_slice(&system_request(8, &[host.len() as u8]));
+    req.extend_from_slice(host.as_bytes());
+    let input = files::send_request(receiver.connect()?, &req)?;
     read_system_reply(input)
 }
 
@@ -628,5 +744,27 @@ mod tests {
         )
         .unwrap_err();
         assert!(legacy.contains("does not support system settings"));
+
+        let reply_id = b"OK id=0123456789abcdef net=ethernet net_ready=1 waiting_dial=0 modem_conn=0 ip=192.168.1.42 serial=ready gdemu=1 ntp=1 clock=synced time=2026-12-23T14:45 zone=UTC cp=on cp_status=ok bios=1 lang=1 stereo=1 autostart=1 cid=0123456789ABCDEF mac=00:d0:f1:12:34:56 name=Living%20Room%20%251 host=dc-living\n";
+        let with_id = read_system_reply(&reply_id[..]).unwrap();
+        assert_eq!(with_id.console_id, Some(0x0123_4567_89ab_cdef));
+        assert_eq!(with_id.mac.as_deref(), Some("00:D0:F1:12:34:56"));
+        assert_eq!(with_id.name.as_deref(), Some("Living Room %1"));
+        assert_eq!(with_id.hostname.as_deref(), Some("dc-living"));
+    }
+
+    #[test]
+    fn validates_console_name_and_hostname() {
+        assert_eq!(validate_console_name("  Living Room DC  ").unwrap(), "Living Room DC");
+        assert_eq!(validate_console_name("   ").unwrap(), "");
+        assert!(validate_console_name(&"a".repeat(33)).is_err());
+        assert!(validate_console_name("bad\tname").is_err());
+
+        assert_eq!(validate_hostname("  dc-living  ").unwrap(), "dc-living");
+        assert_eq!(validate_hostname("").unwrap(), "");
+        assert!(validate_hostname("-bad").is_err());
+        assert!(validate_hostname("bad.").is_err());
+        assert!(validate_hostname("has space").is_err());
+        assert!(validate_hostname(&"a".repeat(24)).is_err());
     }
 }

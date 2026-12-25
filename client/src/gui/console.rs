@@ -1,9 +1,11 @@
-use crate::connection::Endpoint;
+use crate::connection::{self, DiscoveredConsole, Endpoint};
 use crate::desktop::DesktopGame;
 use crate::system::{self, SystemState};
 use crate::timezone;
 use crate::vmu_icon::{self, VmuAppearance};
-use crate::vmu_ops::{self, FileDetails, RichCatalog, RichFile, SlotInfo, SlotPresence};
+use crate::vmu_ops::{
+    self, FileDetails, PixelImage, RichCatalog, RichFile, SlotInfo, SlotPresence,
+};
 use crate::{query_slots, Slot, DEFAULT_PORT, MAX_VMUS};
 use std::collections::{HashMap, VecDeque};
 use std::fmt;
@@ -219,7 +221,7 @@ pub(super) struct ConsoleSession {
     pub details_cache: HashMap<(Slot, [u8; 12]), FileDetails>,
     pub prefetch_queue: VecDeque<PrefetchItem>,
     pub prefetch_gen: u64,
-    pub prefetch_in_flight: Option<u64>,
+    pub prefetch_in_flight: Option<(u64, PrefetchItem)>,
     pub selected_files: Vec<usize>,
     pub inspected_file: Option<usize>,
     pub customize_slot: Option<Slot>,
@@ -241,6 +243,8 @@ pub(super) struct ConsoleSession {
     pub timezone_choice: Option<String>,
     pub timezone_offset: String,
     pub clock_input: String,
+    pub name_input: String,
+    pub hostname_input: String,
 }
 
 impl ConsoleSession {
@@ -270,6 +274,16 @@ impl ConsoleSession {
             .as_ref()
             .and_then(|s| s.local_time)
             .map(|dt| dt.to_string())
+            .unwrap_or_default();
+        let name_input = probed
+            .system
+            .as_ref()
+            .and_then(|s| s.name.clone())
+            .unwrap_or_default();
+        let hostname_input = probed
+            .system
+            .as_ref()
+            .and_then(|s| s.hostname.clone())
             .unwrap_or_default();
 
         let mut bios_icon_cache = HashMap::new();
@@ -322,13 +336,59 @@ impl ConsoleSession {
             timezone_choice,
             timezone_offset,
             clock_input,
+            name_input,
+            hostname_input,
         };
         session.queue_all_readable_slots();
         session
     }
 
+    pub(super) fn console_name(&self) -> Option<&str> {
+        self.system.as_ref().and_then(|s| s.name.as_deref())
+    }
+
+    pub(super) fn hostname(&self) -> Option<&str> {
+        self.system.as_ref().and_then(|s| s.hostname.as_deref())
+    }
+
+    pub(super) fn console_id(&self) -> Option<u64> {
+        self.system.as_ref().and_then(|s| s.console_id)
+    }
+
+    pub(super) fn console_id_hex(&self) -> Option<String> {
+        self.console_id().map(connection::format_console_id)
+    }
+
+    pub(super) fn mac(&self) -> Option<&str> {
+        self.system.as_ref().and_then(|s| s.mac.as_deref())
+    }
+
     pub(super) fn label(&self) -> String {
-        endpoint_label(&self.endpoint)
+        connection::primary_console_name(
+            self.console_name(),
+            self.hostname(),
+            self.console_id(),
+        )
+        .unwrap_or_else(|| endpoint_label(&self.endpoint))
+    }
+
+    pub(super) fn long_label(&self) -> String {
+        connection::long_console_label(
+            self.console_name(),
+            self.hostname(),
+            self.console_id(),
+            &self.endpoint,
+        )
+    }
+
+    pub(super) fn has_games(&self) -> bool {
+        self.system.as_ref().is_some_and(|s| s.gdemu) || !self.games.is_empty()
+    }
+
+    pub(super) fn normalize_tab(&mut self) {
+        if self.tab == ConsoleTab::Games && !self.has_games() {
+            self.tab = ConsoleTab::Vmus;
+        }
     }
 
     pub(super) fn apply_system(&mut self, state: SystemState) {
@@ -342,7 +402,10 @@ impl ConsoleSession {
         if let Some(dt) = state.local_time {
             self.clock_input = dt.to_string();
         }
+        self.name_input = state.name.clone().unwrap_or_default();
+        self.hostname_input = state.hostname.clone().unwrap_or_default();
         self.system = Some(state);
+        self.normalize_tab();
     }
 
     pub(super) fn apply_slots(&mut self, slots: [SlotInfo; MAX_VMUS]) {
@@ -398,6 +461,14 @@ impl ConsoleSession {
         }
     }
 
+    pub(super) fn is_slow_link(&self) -> bool {
+        matches!(self.endpoint, Endpoint::Serial { .. })
+            || self
+                .system
+                .as_ref()
+                .is_some_and(|s| s.network == system::NetworkKind::Modem)
+    }
+
     pub(super) fn cancel_prefetch(&mut self) {
         self.prefetch_gen = self.prefetch_gen.wrapping_add(1);
         self.prefetch_queue.clear();
@@ -405,13 +476,48 @@ impl ConsoleSession {
 
     pub(super) fn queue_all_readable_slots(&mut self) {
         self.cancel_prefetch();
-        for slot in self.readable_slots() {
+        let readable = self.readable_slots();
+        if self.is_slow_link() {
+            // Avoid saturating 56k DreamPi or serial links by prefetching unopened VMUs.
+            if let Some(active) = self.active_slot.filter(|s| readable.contains(s)) {
+                if self.catalogs[slot_index(active)].is_none() {
+                    self.prefetch_queue
+                        .push_back(PrefetchItem::SlotCatalog(active));
+                } else {
+                    self.queue_missing_details(active);
+                }
+            }
+            return;
+        }
+        for slot in readable {
             if self.catalogs[slot_index(slot)].is_none() {
                 self.prefetch_queue.push_back(PrefetchItem::SlotCatalog(slot));
             }
         }
         if let Some(active) = self.active_slot {
             self.prioritize_slot_prefetch(active);
+        }
+    }
+
+    pub(super) fn queue_missing_details(&mut self, slot: Slot) {
+        let Some(catalog) = &self.catalogs[slot_index(slot)] else {
+            return;
+        };
+        let mut missing = Vec::new();
+        for file in &catalog.files {
+            if !self.details_cache.contains_key(&(slot, file.raw_name)) {
+                let item = PrefetchItem::FileDetails(slot, file.raw_name);
+                let in_flight = self
+                    .prefetch_in_flight
+                    .as_ref()
+                    .is_some_and(|&(gen, ref active)| gen == self.prefetch_gen && *active == item);
+                if !in_flight && !self.prefetch_queue.contains(&item) {
+                    missing.push(item);
+                }
+            }
+        }
+        for item in missing.into_iter().rev() {
+            self.prefetch_queue.push_front(item);
         }
     }
 
@@ -485,7 +591,7 @@ impl ConsoleSession {
             for item in missing_details.into_iter().rev() {
                 self.prefetch_queue.push_front(item);
             }
-        } else {
+        } else if !self.is_slow_link() {
             for item in missing_details {
                 self.prefetch_queue.push_back(item);
             }
@@ -579,6 +685,21 @@ impl ConsoleSession {
         self.customize_clear_icondata = false;
     }
 
+    pub(super) fn file_list_icon<'a>(
+        &'a self,
+        slot: Slot,
+        file: &'a RichFile,
+        anim_ticks: u64,
+    ) -> Option<&'a PixelImage> {
+        self.details_cache
+            .get(&(slot, file.raw_name))
+            .and_then(|d| {
+                let frame_idx = animation_frame(anim_ticks, d.icons.len(), d.icon_anim_speed);
+                d.icons.get(frame_idx)
+            })
+            .or(file.icon.as_ref())
+    }
+
     pub(super) fn has_visible_animation(&self) -> bool {
         if self.tab != ConsoleTab::Vmus {
             return false;
@@ -590,10 +711,21 @@ impl ConsoleSession {
                     .is_some_and(|g| g.frames.len() >= 2 && g.anim_speed > 0)
             }),
             VmuSubView::Files => {
-                self.vmu_right_pane == VmuRightPane::Details
-                    && self
-                        .active_file_details()
-                        .is_some_and(|d| d.icons.len() >= 2 && d.icon_anim_speed > 0)
+                let list_animated = self
+                    .active_slot
+                    .zip(self.active_catalog())
+                    .is_some_and(|(slot, cat)| {
+                        cat.files.iter().any(|f| {
+                            self.details_cache
+                                .get(&(slot, f.raw_name))
+                                .is_some_and(|d| d.icons.len() >= 2 && d.icon_anim_speed > 0)
+                        })
+                    });
+                list_animated
+                    || (self.vmu_right_pane == VmuRightPane::Details
+                        && self
+                            .active_file_details()
+                            .is_some_and(|d| d.icons.len() >= 2 && d.icon_anim_speed > 0))
             }
             VmuSubView::Customize => false,
         }
@@ -616,7 +748,7 @@ pub(super) enum ManualTransport {
 impl fmt::Display for ManualTransport {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Network => f.write_str("Network (IP / DreamPi)"),
+            Self::Network => f.write_str("Network (Host / IP)"),
             Self::Serial => f.write_str("USB serial"),
         }
     }
@@ -624,8 +756,8 @@ impl fmt::Display for ManualTransport {
 
 #[derive(Clone, Debug)]
 pub(super) struct ConnectDialog {
-    pub discovered: Vec<Endpoint>,
-    pub selected: Option<Endpoint>,
+    pub discovered: Vec<DiscoveredConsole>,
+    pub selected: Option<DiscoveredConsole>,
     pub manual_transport: ManualTransport,
     pub host: String,
     pub port: String,
@@ -683,7 +815,7 @@ impl ConnectDialog {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum TransferTargetChoice {
     Connected { id: ConsoleId, label: String },
-    Discovered(Endpoint),
+    Discovered(DiscoveredConsole),
     Manual,
 }
 
@@ -691,8 +823,8 @@ impl fmt::Display for TransferTargetChoice {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Connected { label, .. } => write!(f, "{label} (connected)"),
-            Self::Discovered(ep) => write!(f, "{} (discovered)", endpoint_label(ep)),
-            Self::Manual => f.write_str("Enter IP / serial manually…"),
+            Self::Discovered(console) => write!(f, "{console} (discovered)"),
+            Self::Manual => f.write_str("Enter host / IP / serial manually…"),
         }
     }
 }
@@ -705,12 +837,14 @@ pub(super) struct TransferDialog {
     pub all_files: bool,
     pub move_files: bool,
     pub target: TransferTargetChoice,
-    pub discovered: Vec<Endpoint>,
+    pub discovered: Vec<DiscoveredConsole>,
     pub manual_transport: ManualTransport,
     pub host: String,
     pub port: String,
     pub serial_device: String,
-    pub dest_slot: Slot,
+    pub dest_slot: Option<Slot>,
+    pub probed_dest_slots: Option<Vec<SlotInfo>>,
+    pub probing_dest_slots: bool,
     pub replace: bool,
     pub scanning: bool,
     pub busy: bool,
@@ -718,11 +852,12 @@ pub(super) struct TransferDialog {
 }
 
 impl TransferDialog {
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn new(
         source_id: ConsoleId,
-        source_label: String,
+        target: TransferTargetChoice,
         source_slot: Slot,
-        default_dest_slot: Slot,
+        default_dest_slot: Option<Slot>,
         files: Vec<RichFile>,
         all_files: bool,
         move_files: bool,
@@ -733,16 +868,15 @@ impl TransferDialog {
             files,
             all_files,
             move_files,
-            target: TransferTargetChoice::Connected {
-                id: source_id,
-                label: source_label,
-            },
+            target,
             discovered: Vec::new(),
             manual_transport: ManualTransport::Network,
             host: String::new(),
             port: DEFAULT_PORT.to_string(),
             serial_device: String::new(),
             dest_slot: default_dest_slot,
+            probed_dest_slots: None,
+            probing_dest_slots: false,
             replace: false,
             scanning: false,
             busy: false,
@@ -797,6 +931,69 @@ mod tests {
         assert!(!same_console(&net1, Some(*b"console1"), &net2, Some(*b"console2")));
         assert!(same_console(&net1, None, &net1, None));
         assert_eq!(endpoint_label(&net1), "192.168.1.10");
+    }
+
+    #[test]
+    fn resolves_short_and_long_console_labels_across_fallback_chain() {
+        let ep = Endpoint::Network((Ipv4Addr::new(192, 168, 1, 10), 17421).into());
+        let make_state = |name: Option<&str>, hostname: Option<&str>, cid: Option<u64>| SystemState {
+            receiver_id: None,
+            console_id: cid,
+            mac: Some("00:D0:F1:12:34:56".into()),
+            name: name.map(str::to_owned),
+            hostname: hostname.map(str::to_owned),
+            network: system::NetworkKind::Ethernet,
+            net_ready: true,
+            waiting_dial: false,
+            modem_connected: false,
+            ip: Some("192.168.1.10".into()),
+            serial: system::SerialKind::Ready,
+            gdemu: true,
+            ntp_enabled: true,
+            clock_status: system::ClockStatus::Synced,
+            local_time: None,
+            timezone: "UTC".into(),
+            checkpoint: true,
+            checkpoint_status: system::CheckpointFlashStatus::Ok,
+            bios_available: true,
+            language: system::BiosLanguage::English,
+            stereo: true,
+            autostart: true,
+        };
+        let mut session = ConsoleSession::from_probe(
+            ConsoleId(1),
+            ProbedConsole {
+                endpoint: ep,
+                receiver_id: None,
+                system: Some(make_state(
+                    Some("Living Room"),
+                    Some("dc-living"),
+                    Some(0x0123_4567_89ab_cdef),
+                )),
+                legacy_timezone: None,
+                legacy_checkpoint: None,
+                slots: empty_slots(),
+                games: Vec::new(),
+            },
+        );
+        assert_eq!(session.label(), "Living Room");
+        assert_eq!(session.long_label(), "Living Room - 192.168.1.10:17421");
+
+        session.apply_system(make_state(
+            None,
+            Some("dc-living"),
+            Some(0x0123_4567_89ab_cdef),
+        ));
+        assert_eq!(session.label(), "dc-living");
+        assert_eq!(session.long_label(), "dc-living - 192.168.1.10:17421");
+
+        session.apply_system(make_state(None, None, Some(0x0123_4567_89ab_cdef)));
+        assert_eq!(session.label(), "0123456789ABCDEF");
+        assert_eq!(session.long_label(), "0123456789ABCDEF - 192.168.1.10:17421");
+
+        session.apply_system(make_state(None, None, None));
+        assert_eq!(session.label(), "192.168.1.10");
+        assert_eq!(session.long_label(), "192.168.1.10:17421");
     }
 
     #[test]
@@ -896,5 +1093,171 @@ mod tests {
         session.apply_slots(empty_slots());
         assert!(session.active_catalog().is_none());
         assert!(session.active_file_details().is_none());
+    }
+
+    #[test]
+    fn animates_file_list_icons_from_cached_details() {
+        let a1 = Slot {
+            controller: 0,
+            number: 1,
+        };
+        let raw_name = *b"ANIM01\0\0\0\0\0\0";
+        let frame0 = PixelImage {
+            width: 32,
+            height: 32,
+            rgba: vec![0x11; 32 * 32 * 4],
+        };
+        let frame1 = PixelImage {
+            width: 32,
+            height: 32,
+            rgba: vec![0x22; 32 * 32 * 4],
+        };
+        let file = RichFile {
+            raw_name,
+            display_name: "ANIM01".into(),
+            file_type: 0x33,
+            protected: false,
+            blocks: 4,
+            directory_index: 0,
+            modified: String::new(),
+            icon: Some(frame0.clone()),
+        };
+        let mut slots = empty_slots();
+        slots[0] = SlotInfo::ready_legacy(a1);
+        let probed = ProbedConsole {
+            endpoint: Endpoint::Network((Ipv4Addr::new(192, 168, 1, 10), 17421).into()),
+            receiver_id: None,
+            system: None,
+            legacy_timezone: None,
+            legacy_checkpoint: None,
+            slots,
+            games: Vec::new(),
+        };
+        let mut session = ConsoleSession::from_probe(ConsoleId(1), probed);
+        session.tab = ConsoleTab::Vmus;
+        session.vmu_view = VmuSubView::Files;
+        session.vmu_right_pane = VmuRightPane::Upload;
+        session.active_slot = Some(a1);
+        session.apply_catalog(
+            a1,
+            RichCatalog {
+                total_blocks: Some(200),
+                free_blocks: Some(196),
+                icons_supported: true,
+                files: vec![file.clone()],
+            },
+            false,
+        );
+
+        // Before details arrive, fall back to static frame 0 and don't tick animations.
+        assert!(!session.has_visible_animation());
+        assert_eq!(session.file_list_icon(a1, &file, 5), Some(&frame0));
+
+        session.cache_file_details(
+            a1,
+            FileDetails {
+                file: file.clone(),
+                kind: vmu_ops::DetailsKind::Vms,
+                header_offset: 0,
+                has_header: true,
+                short_description: "Anim".into(),
+                long_description: String::new(),
+                application: String::new(),
+                icon_count: 2,
+                icon_anim_speed: 3,
+                eyecatch_type: 0,
+                crc: 0,
+                data_length: 0,
+                reserved: [0; 20],
+                icon_palette: [0; 16],
+                artwork_truncated: false,
+                icons: vec![frame0.clone(), frame1.clone()],
+                eyecatch: None,
+            },
+        );
+
+        // Animated list icon drives the animation timer even without a selected file or Details tab.
+        assert!(session.has_visible_animation());
+        assert_eq!(session.file_list_icon(a1, &file, 0), Some(&frame0));
+        assert_eq!(session.file_list_icon(a1, &file, 3), Some(&frame1));
+        assert_eq!(session.file_list_icon(a1, &file, 6), Some(&frame0));
+    }
+
+    #[test]
+    fn slow_links_avoid_eagerly_prefetching_unopened_slots() {
+        let a1 = Slot {
+            controller: 0,
+            number: 1,
+        };
+        let b1 = Slot {
+            controller: 1,
+            number: 1,
+        };
+        let mut slots = empty_slots();
+        slots[slot_index(a1)] = SlotInfo::ready_legacy(a1);
+        slots[slot_index(b1)] = SlotInfo::ready_legacy(b1);
+        let state = SystemState {
+            receiver_id: None,
+            console_id: None,
+            mac: None,
+            name: None,
+            hostname: None,
+            network: system::NetworkKind::Modem,
+            net_ready: true,
+            waiting_dial: false,
+            modem_connected: true,
+            ip: Some("192.168.2.98".into()),
+            serial: system::SerialKind::None,
+            gdemu: false,
+            ntp_enabled: true,
+            clock_status: system::ClockStatus::Synced,
+            local_time: None,
+            timezone: "UTC".into(),
+            checkpoint: true,
+            checkpoint_status: system::CheckpointFlashStatus::Ok,
+            bios_available: true,
+            language: system::BiosLanguage::English,
+            stereo: true,
+            autostart: true,
+        };
+        let probed = ProbedConsole {
+            endpoint: Endpoint::Network((Ipv4Addr::new(192, 168, 2, 98), 17421).into()),
+            receiver_id: None,
+            system: Some(state),
+            legacy_timezone: None,
+            legacy_checkpoint: None,
+            slots,
+            games: Vec::new(),
+        };
+        let mut session = ConsoleSession::from_probe(ConsoleId(1), probed);
+        assert!(session.is_slow_link());
+        assert!(session.prefetch_queue.is_empty());
+
+        // Opening A1 queues its missing file details once its catalog is loaded.
+        let raw_name = *b"SAVE01\0\0\0\0\0\0";
+        session.active_slot = Some(a1);
+        session.apply_catalog(
+            a1,
+            RichCatalog {
+                total_blocks: Some(200),
+                free_blocks: Some(196),
+                icons_supported: true,
+                files: vec![RichFile {
+                    raw_name,
+                    display_name: "SAVE01".into(),
+                    file_type: 0x33,
+                    protected: false,
+                    blocks: 4,
+                    directory_index: 0,
+                    modified: String::new(),
+                    icon: None,
+                }],
+            },
+            false,
+        );
+        assert_eq!(
+            session.prefetch_queue.front(),
+            Some(&PrefetchItem::FileDetails(a1, raw_name))
+        );
     }
 }

@@ -28,8 +28,8 @@ use connection::{Endpoint, Link};
 const DEFAULT_PORT: u16 = 17421;
 const PROTOCOL_VERSION: u8 = 2;
 const HEADER_SIZE: usize = 28;
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
-const TRANSFER_TIMEOUT: Duration = Duration::from_secs(120);
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
+const TRANSFER_TIMEOUT: Duration = Duration::from_secs(180);
 const BLOCK_SIZE: usize = 512;
 const MAX_GAME_SIZE: usize = 128 * BLOCK_SIZE;
 const MAX_FILE_SIZE: usize = 254 * BLOCK_SIZE;
@@ -406,10 +406,26 @@ enum Transfer {
         #[arg(long)]
         now: bool,
     },
-    /// View or change Dreamcast BIOS settings (language, audio, auto start) or exit to BIOS.
+    /// View or change Dreamcast name, hostname, BIOS settings (language, audio, auto start), or exit to BIOS.
     System {
         #[command(flatten)]
         connection: ConnectionOptions,
+
+        /// Set DreamPilot console display name (up to 32 printable ASCII characters; stored in partition 3).
+        #[arg(long, value_name = "NAME", value_parser = system::validate_console_name, conflicts_with = "clear_name")]
+        name: Option<String>,
+
+        /// Clear the saved DreamPilot console display name.
+        #[arg(long)]
+        clear_name: bool,
+
+        /// Set Sega / KOS ISP hostname (up to 23 characters; stored in flash block 0xE0).
+        #[arg(long, value_name = "HOSTNAME", value_parser = system::validate_hostname, conflicts_with = "clear_hostname")]
+        hostname: Option<String>,
+
+        /// Clear the saved ISP hostname in flash block 0xE0.
+        #[arg(long)]
+        clear_hostname: bool,
 
         /// Set BIOS language (japanese, english, german, french, spanish, italian).
         #[arg(long, value_name = "LANGUAGE", value_parser = system::BiosLanguage::parse)]
@@ -1248,6 +1264,10 @@ fn execute(transfer: &Transfer) -> Result<ExitCode, String> {
         }
         Transfer::System {
             connection,
+            name,
+            clear_name,
+            hostname,
+            clear_hostname,
             language,
             audio,
             autostart,
@@ -1272,6 +1292,16 @@ fn execute(transfer: &Transfer) -> Result<ExitCode, String> {
             }
             let mut receiver = connection::select(connection)?;
             let mut state = None;
+            if *clear_name {
+                state = Some(system::set_name(&mut receiver, "")?);
+            } else if let Some(new_name) = name {
+                state = Some(system::set_name(&mut receiver, new_name)?);
+            }
+            if *clear_hostname {
+                state = Some(system::set_hostname(&mut receiver, "")?);
+            } else if let Some(new_host) = hostname {
+                state = Some(system::set_hostname(&mut receiver, new_host)?);
+            }
             if let Some(lang) = *language {
                 state = Some(system::set_language(&mut receiver, lang)?);
             }
@@ -1288,6 +1318,7 @@ fn execute(transfer: &Transfer) -> Result<ExitCode, String> {
                 Some(s) => s,
                 None => system::query(&mut receiver)?,
             };
+            print_identity_state(&state);
             print_bios_state(&state);
             Ok(ExitCode::SUCCESS)
         }
@@ -1430,6 +1461,21 @@ fn print_clock_state(state: &system::SystemState) {
     println!("BIOS checkpoint: {}", state.checkpoint_summary());
 }
 
+fn print_identity_state(state: &system::SystemState) {
+    if let Some(name) = &state.name {
+        println!("Console name: {name}");
+    }
+    if let Some(hostname) = &state.hostname {
+        println!("Hostname: {hostname}");
+    }
+    if let Some(cid) = state.console_id {
+        println!("Console ID: {}", connection::format_console_id(cid));
+    }
+    if let Some(mac) = &state.mac {
+        println!("MAC address: {mac}");
+    }
+}
+
 fn print_bios_state(state: &system::SystemState) {
     if state.bios_available {
         println!("Language: {}", state.language);
@@ -1445,7 +1491,16 @@ fn print_full_status(
     state: &system::SystemState,
     slots: Option<&[vmu_ops::SlotInfo; MAX_VMUS]>,
 ) {
-    println!("Console: {endpoint}");
+    println!(
+        "Console: {}",
+        connection::long_console_label(
+            state.name.as_deref(),
+            state.hostname.as_deref(),
+            state.console_id,
+            endpoint,
+        )
+    );
+    print_identity_state(state);
     println!(
         "Network: {} ({})",
         state.network,
@@ -1714,14 +1769,31 @@ mod tests {
         ));
         assert!(parse(&["clock", "manual", "--now"]).is_err());
         assert!(matches!(
-            parse(&["system", "--language", "japanese", "--audio", "mono", "--autostart", "off"]).unwrap(),
+            parse(&[
+                "system",
+                "--name",
+                "Living Room",
+                "--hostname",
+                "dc-living",
+                "--language",
+                "japanese",
+                "--audio",
+                "mono",
+                "--autostart",
+                "off"
+            ])
+            .unwrap(),
             Transfer::System {
+                name: Some(_),
+                hostname: Some(_),
                 language: Some(system::BiosLanguage::Japanese),
                 audio: Some(AudioSetting::Mono),
                 autostart: Some(ToggleSetting::Off),
                 ..
             }
         ));
+        assert!(parse(&["system", "--name", "DC", "--clear-name"]).is_err());
+        assert!(parse(&["system", "--hostname", "bad host"]).is_err());
         assert!(matches!(
             parse(&["system", "exit-bios", "--host", "dc.local"]).unwrap(),
             Transfer::System { command: Some(SystemCommand::ExitBios { .. }), .. }

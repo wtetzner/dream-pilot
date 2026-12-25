@@ -22,6 +22,8 @@ enum {
     SLOT_COUNT = 100,
     SLOT_BLOCKS = 4,
     HEADER_BYTES = 2 * PAYLOAD_BYTES,
+    NAME_BLOCK = 2,
+    NAME_PAYLOAD_OFFSET = 10,
     CONFIG_BLOCK = 3,
     CONFIG_NAME_OFFSET = 10,
     CONFIG_NAME_MAX = PAYLOAD_BYTES - CONFIG_NAME_OFFSET,
@@ -30,13 +32,18 @@ enum {
     SYSCFG_LANG_OFFSET = 5,
     SYSCFG_MONO_OFFSET = 6,
     SYSCFG_AUTOSTART_OFFSET = 7,
+    ISP_METHOD_OFFSET = 4,
+    ISP_HOSTNAME_OFFSET = 36,
+    ISP_HOSTNAME_BYTES = 24,
 };
 
 /* Use a dedicated product identifier rather than the menu disc's generic
-   T0000 ID. The fourth slot block leaves the third (play log) available. */
+   T0000 ID. Block 2 holds DreamPilot's console name and block 3 holds clock
+   preferences. */
 static const uint8_t product_id[10] = {'D','R','E','A','M','P','I','L','O','T'};
 static const char product_title[] = "DreamPilot settings";
 static const char file_title[] = "DreamPilot timezone";
+static const uint8_t name_magic[8] = {'D','P','N','A','M','E','0','1'};
 static const uint8_t config_magic[8] = {'D','P','Z','O','N','E','0','1'};
 static const uint8_t partition_magic[16] = {'K','A','T','A','N','A','_','F','L','A','S','H','_','_','_','_'};
 
@@ -242,6 +249,74 @@ static bool read_config(const uint8_t *config, char name[CONFIG_NAME_MAX + 1],
     return true;
 }
 
+bool receiver_settings_valid_name(const char *name) {
+    if(!name)
+        return false;
+    size_t length = strlen(name);
+    if(length > RECEIVER_NAME_MAX)
+        return false;
+    if(length > 0 && (name[0] == ' ' || name[length - 1] == ' '))
+        return false;
+    for(size_t i = 0; i < length; ++i) {
+        unsigned char c = (unsigned char)name[i];
+        if(c < 0x20 || c > 0x7e)
+            return false;
+    }
+    return true;
+}
+
+bool receiver_settings_valid_hostname(const char *hostname) {
+    if(!hostname)
+        return false;
+    size_t length = strlen(hostname);
+    if(length > RECEIVER_HOSTNAME_MAX)
+        return false;
+    if(length == 0)
+        return true;
+    if(hostname[0] == '-' || hostname[0] == '.' ||
+       hostname[length - 1] == '-' || hostname[length - 1] == '.')
+        return false;
+    for(size_t i = 0; i < length; ++i) {
+        unsigned char c = (unsigned char)hostname[i];
+        bool ok = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+                  (c >= '0' && c <= '9') || c == '-' || c == '.' || c == '_';
+        if(!ok)
+            return false;
+    }
+    return true;
+}
+
+static bool make_name_record(uint8_t record[PAYLOAD_BYTES], const char *name) {
+    if(!receiver_settings_valid_name(name))
+        return false;
+    size_t length = strlen(name);
+    memset(record, 0xff, PAYLOAD_BYTES);
+    memcpy(record, name_magic, sizeof(name_magic));
+    record[8] = 1;
+    record[9] = (uint8_t)length;
+    if(length)
+        memcpy(record + NAME_PAYLOAD_OFFSET, name, length);
+    return true;
+}
+
+static bool read_name_record(const uint8_t *record, char out[RECEIVER_NAME_MAX + 1]) {
+    if(!record || memcmp(record, name_magic, sizeof(name_magic)) || record[8] != 1)
+        return false;
+    size_t length = record[9];
+    if(length > RECEIVER_NAME_MAX ||
+       !erased(record + NAME_PAYLOAD_OFFSET + length,
+               PAYLOAD_BYTES - NAME_PAYLOAD_OFFSET - length))
+        return false;
+    char tmp[RECEIVER_NAME_MAX + 1];
+    memcpy(tmp, record + NAME_PAYLOAD_OFFSET, length);
+    tmp[length] = '\0';
+    if(!receiver_settings_valid_name(tmp))
+        return false;
+    if(out)
+        memcpy(out, tmp, length + 1);
+    return true;
+}
+
 struct slot_search {
     int owned;
     int partial;
@@ -257,6 +332,7 @@ static enum receiver_settings_status find_slot(const struct flash_partition *par
         unsigned id = FIRST_SLOT + i * SLOT_BLOCKS;
         const uint8_t *first = logical_payload(partition, id);
         const uint8_t *second = logical_payload(partition, id + 1);
+        const uint8_t *name_block = logical_payload(partition, id + NAME_BLOCK);
         const uint8_t *config = logical_payload(partition, id + CONFIG_BLOCK);
         if(first && second) {
             uint8_t header[HEADER_BYTES];
@@ -272,12 +348,16 @@ static enum receiver_settings_status find_slot(const struct flash_partition *par
             }
         }
 
-        char name[CONFIG_NAME_MAX + 1];
-        if(read_config(config, name, NULL, NULL) && !partition->seen[id + 2] &&
+        char tz_name[CONFIG_NAME_MAX + 1];
+        bool valid_config = read_config(config, tz_name, NULL, NULL);
+        bool valid_name = read_name_record(name_block, NULL);
+        if((valid_config || valid_name) &&
+           (config ? valid_config : !partition->seen[id + CONFIG_BLOCK]) &&
+           (name_block ? valid_name : !partition->seen[id + NAME_BLOCK]) &&
            (first ? !memcmp(first, expected, PAYLOAD_BYTES) : !partition->seen[id]) &&
            (second ? !memcmp(second, expected + PAYLOAD_BYTES, PAYLOAD_BYTES) : !partition->seen[id + 1])) {
             /* An interrupted initial save can be resumed if any completed
-               header blocks are ours and the fourth block identifies us. */
+               header or data blocks belong to DreamPilot. */
             if(result->partial < 0)
                 result->partial = (int)id;
             continue;
@@ -350,6 +430,8 @@ static enum receiver_settings_status load_preferences(struct flash_partition *pa
         return RECEIVER_SETTINGS_MISSING;
     char name[CONFIG_NAME_MAX + 1];
     const uint8_t *config = logical_payload(partition, (unsigned)slots.owned + CONFIG_BLOCK);
+    if(!config)
+        return RECEIVER_SETTINGS_MISSING;
     struct receiver_preferences loaded;
     if(!read_config(config, name, &loaded.checkpoint, &loaded.ntp_enabled) ||
        !receiver_zone_find(name, &loaded.zone))
@@ -565,5 +647,210 @@ const char *receiver_settings_system_error(enum receiver_settings_status status)
         case RECEIVER_SETTINGS_INVALID: break;
     }
     return "BIOS system settings flash contains invalid or unsupported data.";
+}
+
+static enum receiver_settings_status load_name(const struct flash_partition *partition,
+                                               char *out, size_t size) {
+    struct slot_search slots;
+    enum receiver_settings_status status = find_slot(partition, &slots);
+    if(status != RECEIVER_SETTINGS_OK)
+        return status;
+    if(slots.owned < 0)
+        return RECEIVER_SETTINGS_MISSING;
+    const uint8_t *record = logical_payload(partition, (unsigned)slots.owned + NAME_BLOCK);
+    if(!record)
+        return RECEIVER_SETTINGS_MISSING;
+    char loaded[RECEIVER_NAME_MAX + 1];
+    if(!read_name_record(record, loaded))
+        return RECEIVER_SETTINGS_INVALID;
+    size_t len = strlen(loaded);
+    if(len >= size)
+        return RECEIVER_SETTINGS_INVALID;
+    memcpy(out, loaded, len + 1);
+    return RECEIVER_SETTINGS_OK;
+}
+
+static enum receiver_settings_status save_name(struct flash_partition *partition,
+                                               const char *name) {
+    uint8_t record[PAYLOAD_BYTES];
+    if(!make_name_record(record, name))
+        return RECEIVER_SETTINGS_INVALID;
+    struct slot_search slots;
+    enum receiver_settings_status status = find_slot(partition, &slots);
+    if(status != RECEIVER_SETTINGS_OK)
+        return status;
+    int slot = slots.owned >= 0 ? slots.owned : slots.partial >= 0 ? slots.partial : slots.empty;
+    if(slot < 0)
+        return RECEIVER_SETTINGS_FULL;
+
+    unsigned id = (unsigned)slot;
+    const uint8_t *old = logical_payload(partition, id + NAME_BLOCK);
+    char previous[RECEIVER_NAME_MAX + 1];
+    if(old && !read_name_record(old, previous))
+        return RECEIVER_SETTINGS_INVALID;
+    if(!old && !name[0] && slots.owned >= 0)
+        return RECEIVER_SETTINGS_OK;
+    if(!old && !name[0] && slots.owned < 0 && slots.partial < 0)
+        return RECEIVER_SETTINGS_OK;
+
+    bool name_changed = !old || strcmp(previous, name) != 0;
+    const uint8_t *old_config = logical_payload(partition, id + CONFIG_BLOCK);
+    bool config_missing = !old_config;
+    uint8_t default_config[PAYLOAD_BYTES];
+    if(config_missing) {
+        const char *default_zone = receiver_zone_name(0);
+        if(!default_zone || !make_config(default_config, default_zone, true, true))
+            return RECEIVER_SETTINGS_INVALID;
+    }
+    bool first_missing = !logical_payload(partition, id);
+    bool second_missing = !logical_payload(partition, id + 1);
+    unsigned required = (unsigned)name_changed + (unsigned)config_missing +
+                        (unsigned)first_missing + (unsigned)second_missing;
+    if(!required)
+        return RECEIVER_SETTINGS_OK;
+    if(required > partition->user_blocks - partition->allocated)
+        return RECEIVER_SETTINGS_FULL;
+    if(!initialize_partition(partition))
+        return RECEIVER_SETTINGS_IO_ERROR;
+
+    uint8_t header[HEADER_BYTES];
+    make_header(header);
+    if((name_changed && !append_payload(partition, id + NAME_BLOCK, record)) ||
+       (config_missing && !append_payload(partition, id + CONFIG_BLOCK, default_config)) ||
+       (second_missing && !append_payload(partition, id + 1, header + PAYLOAD_BYTES)) ||
+       (first_missing && !append_payload(partition, id, header)))
+        return RECEIVER_SETTINGS_IO_ERROR;
+    return RECEIVER_SETTINGS_OK;
+}
+
+enum receiver_settings_status receiver_settings_load_name(char *out, size_t size) {
+    if(!out || !size)
+        return RECEIVER_SETTINGS_INVALID;
+    out[0] = '\0';
+    struct flash_partition *partition = calloc(1, sizeof(*partition));
+    if(!partition)
+        return RECEIVER_SETTINGS_IO_ERROR;
+    enum receiver_settings_status status = inspect_partition(partition, FLASHROM_PT_SETTINGS);
+    if(status == RECEIVER_SETTINGS_OK)
+        status = load_name(partition, out, size);
+    free(partition);
+    return status;
+}
+
+enum receiver_settings_status receiver_settings_save_name(const char *name) {
+    if(!receiver_settings_valid_name(name))
+        return RECEIVER_SETTINGS_INVALID;
+    struct flash_partition *partition = calloc(1, sizeof(*partition));
+    if(!partition)
+        return RECEIVER_SETTINGS_IO_ERROR;
+    enum receiver_settings_status status = inspect_partition(partition, FLASHROM_PT_SETTINGS);
+    if(status == RECEIVER_SETTINGS_OK)
+        status = save_name(partition, name);
+    free(partition);
+    return status;
+}
+
+const char *receiver_settings_name_error(enum receiver_settings_status status) {
+    switch(status) {
+        case RECEIVER_SETTINGS_OK: return "Console name saved.";
+        case RECEIVER_SETTINGS_MISSING: return "No saved console name.";
+        case RECEIVER_SETTINGS_UNAVAILABLE: return "Game settings flash is unavailable.";
+        case RECEIVER_SETTINGS_FULL: return "Game settings flash is full.";
+        case RECEIVER_SETTINGS_IO_ERROR: return "Could not read or write game settings flash.";
+        case RECEIVER_SETTINGS_INVALID: break;
+    }
+    return "Console name or game settings flash is invalid.";
+}
+
+static enum receiver_settings_status load_hostname(const struct flash_partition *partition,
+                                                   char *out, size_t size) {
+    const uint8_t *isp = logical_payload(partition, FLASHROM_B1_IP_SETTINGS);
+    if(!isp)
+        return RECEIVER_SETTINGS_MISSING;
+    const uint8_t *raw = isp + ISP_HOSTNAME_OFFSET;
+    size_t len = 0;
+    while(len < ISP_HOSTNAME_BYTES && raw[len] != 0 && raw[len] != 0xff)
+        ++len;
+    while(len > 0 && (raw[len - 1] == ' ' || raw[len - 1] == '\t'))
+        --len;
+    if(len > RECEIVER_HOSTNAME_MAX)
+        len = RECEIVER_HOSTNAME_MAX;
+    size_t copy = 0;
+    for(size_t i = 0; i < len; ++i) {
+        if(raw[i] < 0x21 || raw[i] > 0x7e)
+            return RECEIVER_SETTINGS_INVALID;
+        if(copy + 1 >= size)
+            return RECEIVER_SETTINGS_INVALID;
+        out[copy++] = (char)raw[i];
+    }
+    out[copy] = '\0';
+    return RECEIVER_SETTINGS_OK;
+}
+
+static enum receiver_settings_status save_hostname(struct flash_partition *partition,
+                                                   const char *hostname) {
+    if(!receiver_settings_valid_hostname(hostname))
+        return RECEIVER_SETTINGS_INVALID;
+    size_t len = strlen(hostname);
+    const uint8_t *existing = logical_payload(partition, FLASHROM_B1_IP_SETTINGS);
+    uint8_t payload[PAYLOAD_BYTES];
+    if(existing) {
+        memcpy(payload, existing, sizeof(payload));
+        memset(payload + ISP_HOSTNAME_OFFSET, 0, ISP_HOSTNAME_BYTES);
+        if(len)
+            memcpy(payload + ISP_HOSTNAME_OFFSET, hostname, len);
+        if(!memcmp(existing, payload, sizeof(payload)))
+            return RECEIVER_SETTINGS_OK;
+    } else {
+        if(len == 0)
+            return RECEIVER_SETTINGS_OK;
+        memset(payload, 0, sizeof(payload));
+        memcpy(payload, "SEGA", 4);
+        payload[ISP_METHOD_OFFSET] = FLASHROM_ISP_DHCP;
+        memcpy(payload + ISP_HOSTNAME_OFFSET, hostname, len);
+    }
+    if(partition->allocated == partition->user_blocks)
+        return RECEIVER_SETTINGS_FULL;
+    return append_payload(partition, FLASHROM_B1_IP_SETTINGS, payload) ?
+           RECEIVER_SETTINGS_OK : RECEIVER_SETTINGS_IO_ERROR;
+}
+
+enum receiver_settings_status receiver_settings_load_hostname(char *out, size_t size) {
+    if(!out || !size)
+        return RECEIVER_SETTINGS_INVALID;
+    out[0] = '\0';
+    struct flash_partition *partition = calloc(1, sizeof(*partition));
+    if(!partition)
+        return RECEIVER_SETTINGS_IO_ERROR;
+    enum receiver_settings_status status = inspect_partition(partition, FLASHROM_PT_BLOCK_1);
+    if(status == RECEIVER_SETTINGS_OK)
+        status = load_hostname(partition, out, size);
+    free(partition);
+    return status;
+}
+
+enum receiver_settings_status receiver_settings_save_hostname(const char *hostname) {
+    if(!receiver_settings_valid_hostname(hostname))
+        return RECEIVER_SETTINGS_INVALID;
+    struct flash_partition *partition = calloc(1, sizeof(*partition));
+    if(!partition)
+        return RECEIVER_SETTINGS_IO_ERROR;
+    enum receiver_settings_status status = inspect_partition(partition, FLASHROM_PT_BLOCK_1);
+    if(status == RECEIVER_SETTINGS_OK)
+        status = save_hostname(partition, hostname);
+    free(partition);
+    return status;
+}
+
+const char *receiver_settings_hostname_error(enum receiver_settings_status status) {
+    switch(status) {
+        case RECEIVER_SETTINGS_OK: return "Hostname saved.";
+        case RECEIVER_SETTINGS_MISSING: return "No ISP settings record found.";
+        case RECEIVER_SETTINGS_UNAVAILABLE: return "System flash is unavailable.";
+        case RECEIVER_SETTINGS_FULL: return "System flash is full.";
+        case RECEIVER_SETTINGS_IO_ERROR: return "Could not read or write system flash.";
+        case RECEIVER_SETTINGS_INVALID: break;
+    }
+    return "Hostname or system flash is invalid.";
 }
 
