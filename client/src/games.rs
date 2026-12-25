@@ -413,7 +413,7 @@ pub(super) fn fetch_cover(
     let index = u16::try_from(game_index).map_err(|_| "Invalid GDEMU game index".to_string())?;
     let input = files::send_request(receiver.connect()?, &cover_request(index))?;
     let (payload, _) = files::read_payload(input, artwork::COVER_VQ_BYTES, false)?;
-    artwork::decode_vq_160(&payload)
+    artwork::decode_vq_cover(&payload)
         .ok_or_else(|| "Dreamcast returned an invalid cover art payload".into())
 }
 

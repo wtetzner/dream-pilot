@@ -212,7 +212,7 @@ static bool make_config(uint8_t config[PAYLOAD_BYTES], const char *name,
     config[9] = (uint8_t)length;
     memcpy(config + CONFIG_NAME_OFFSET, name, length);
     config[CONFIG_OPTIONS_OFFSET] = (uint8_t)((force_vga ? 1u : 0u) |
-                                              ((games_layout & 3u) << 1));
+                                              ((games_layout & 7u) << 1));
     config[CONFIG_NTP_OFFSET] = ntp_enabled ? 1 : 0;
     config[CONFIG_CHECKPOINT_OFFSET] = checkpoint ? 1 : 0;
     return true;
@@ -228,7 +228,7 @@ static bool read_config(const uint8_t *config, char name[CONFIG_NAME_MAX + 1],
     size_t max_name = CONFIG_NAME_MAX;
     bool checkpoint = true;
     bool ntp = true;
-    bool force_vga = false;
+    bool force_vga = true;
     uint8_t games_layout = RECEIVER_GAMES_LAYOUT_LIST;
     if(config[8] >= 2) {
         --max_name;
@@ -248,8 +248,8 @@ static bool read_config(const uint8_t *config, char name[CONFIG_NAME_MAX + 1],
     if(config[8] >= 4) {
         --max_name;
         uint8_t opts = config[CONFIG_OPTIONS_OFFSET];
-        uint8_t layout = (uint8_t)((opts >> 1) & 3u);
-        if((opts & ~0x07u) != 0 || layout >= RECEIVER_GAMES_LAYOUT_COUNT)
+        uint8_t layout = (uint8_t)((opts >> 1) & 7u);
+        if((opts & ~0x0fu) != 0 || layout >= RECEIVER_GAMES_LAYOUT_COUNT)
             return false;
         force_vga = (opts & 1u) != 0;
         games_layout = layout;
@@ -524,7 +524,7 @@ enum receiver_settings_status receiver_settings_load(struct receiver_preferences
         .zone = 0,
         .checkpoint = true,
         .ntp_enabled = true,
-        .force_vga = false,
+        .force_vga = true,
         .games_layout = RECEIVER_GAMES_LAYOUT_LIST,
     };
     struct flash_partition *partition = calloc(1, sizeof(*partition));
@@ -730,7 +730,7 @@ static enum receiver_settings_status save_name(struct flash_partition *partition
     if(config_missing) {
         const char *default_zone = receiver_zone_name(0);
         if(!default_zone || !make_config(default_config, default_zone, true, true,
-                                         false, RECEIVER_GAMES_LAYOUT_LIST))
+                                         true, RECEIVER_GAMES_LAYOUT_LIST))
             return RECEIVER_SETTINGS_INVALID;
     }
     bool first_missing = !logical_payload(partition, id);

@@ -15,10 +15,12 @@
 #define GDEMU_MAX_DISCS 16u
 #define GDEMU_MAX_SLOT 9999u
 
-#define GDEMU_COVER_SIZE 160u
+#define GDEMU_COVER_SIZE 256u
 #define GDEMU_COVER_VQ_CODEBOOK_BYTES 2048u
-#define GDEMU_COVER_VQ_INDICES_BYTES 6400u
+#define GDEMU_COVER_VQ_INDICES_BYTES 16384u
 #define GDEMU_COVER_VQ_BYTES (GDEMU_COVER_VQ_CODEBOOK_BYTES + GDEMU_COVER_VQ_INDICES_BYTES)
+#define GDEMU_COVER_V1_SIZE 160u
+#define GDEMU_COVER_V1_VQ_BYTES (GDEMU_COVER_VQ_CODEBOOK_BYTES + 6400u)
 
 enum gdemu_vga_support {
     GDEMU_VGA_UNKNOWN = 0,
@@ -106,10 +108,14 @@ const struct gdemu_game *gdemu_game_for_slot(uint16_t slot);
 size_t gdemu_collection_count(void);
 const char *gdemu_collection_name(size_t index);
 
-/* Read a game's 160x160 2x2 RGB565 VQ cover from ARTWORK.BIN via an LRU cache. */
-bool gdemu_read_cover_vq(size_t game_index, uint8_t out[GDEMU_COVER_VQ_BYTES]);
-/* Zero-I/O cache lookup for the UI renderer; returns false if not currently cached. */
-bool gdemu_cached_cover_vq(size_t game_index, uint8_t out[GDEMU_COVER_VQ_BYTES]);
+/* Return the active ARTWORK.BIN cover payload size (18432 for 256x256 DPART002,
+   8448 for legacy 160x160 DPART001, or 0 if no artwork archive is loaded). */
+size_t gdemu_cover_vq_bytes(void);
+/* Read a game's 2x2 RGB565 VQ cover from ARTWORK.BIN via an LRU cache.
+   Returns the payload size in bytes, or 0 if unavailable. */
+size_t gdemu_read_cover_vq(size_t game_index, uint8_t out[GDEMU_COVER_VQ_BYTES]);
+/* Zero-I/O cache lookup for the UI renderer; returns payload size or 0 if not cached. */
+size_t gdemu_cached_cover_vq(size_t game_index, uint8_t out[GDEMU_COVER_VQ_BYTES]);
 
 /* Select an image and wait for the GD-ROM syscalls to recognize it.
    Returns NULL on success, or an error literal or diagnostic in message. */

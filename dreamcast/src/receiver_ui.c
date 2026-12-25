@@ -49,6 +49,8 @@ const char *receiver_ui_layout_name(unsigned layout) {
         "List",
         "Cover Grid",
         "Compact",
+        "Carousel",
+        "Large Covers",
     };
     return layout < RECEIVER_GAMES_LAYOUT_COUNT ? names[layout] : names[0];
 }
@@ -253,6 +255,12 @@ static void scroll_games_to_selection(struct receiver_ui *ui) {
                                                 sel_row, total_rows, RECEIVER_UI_GRID_ROWS);
         ui->scroll = row_scroll * RECEIVER_UI_GRID_COLS;
     }
+    else if(ui->games_layout == RECEIVER_GAMES_LAYOUT_LARGE) {
+        ui->scroll = (ui->selected / RECEIVER_UI_LARGE_COLS) * RECEIVER_UI_LARGE_COLS;
+    }
+    else if(ui->games_layout == RECEIVER_GAMES_LAYOUT_CAROUSEL) {
+        ui->scroll = ui->selected;
+    }
     else if(ui->games_layout == RECEIVER_GAMES_LAYOUT_COMPACT) {
         ui->scroll = scroll_to_selection(ui->scroll, ui->selected,
                                          ui->visible_count, RECEIVER_UI_COMPACT_ROWS);
@@ -434,7 +442,8 @@ static void sync_jump_selection(struct receiver_ui *ui) {
     }
 }
 
-static size_t navigate_games_grid(size_t selected, size_t count, unsigned direction) {
+static size_t navigate_games_grid_cols(size_t selected, size_t count, size_t cols,
+                                       unsigned direction) {
     if(!count)
         return 0;
     if(direction == UI_LEFT)
@@ -442,23 +451,38 @@ static size_t navigate_games_grid(size_t selected, size_t count, unsigned direct
     if(direction == UI_RIGHT)
         return (selected + 1) % count;
     if(direction == UI_UP) {
-        if(selected >= RECEIVER_UI_GRID_COLS)
-            return selected - RECEIVER_UI_GRID_COLS;
-        size_t col = selected % RECEIVER_UI_GRID_COLS;
-        size_t last_row = (count - 1u) / RECEIVER_UI_GRID_COLS;
-        size_t candidate = last_row * RECEIVER_UI_GRID_COLS + col;
+        if(selected >= cols)
+            return selected - cols;
+        size_t col = selected % cols;
+        size_t last_row = (count - 1u) / cols;
+        size_t candidate = last_row * cols + col;
         return candidate < count ? candidate : count - 1;
     }
     if(direction == UI_DOWN) {
-        if(selected + RECEIVER_UI_GRID_COLS < count)
-            return selected + RECEIVER_UI_GRID_COLS;
-        size_t cur_row = selected / RECEIVER_UI_GRID_COLS;
-        size_t last_row = (count - 1u) / RECEIVER_UI_GRID_COLS;
+        if(selected + cols < count)
+            return selected + cols;
+        size_t cur_row = selected / cols;
+        size_t last_row = (count - 1u) / cols;
         if(cur_row < last_row)
             return count - 1;
-        size_t col = selected % RECEIVER_UI_GRID_COLS;
+        size_t col = selected % cols;
         return col < count ? col : count - 1;
     }
+    return selected;
+}
+
+static size_t navigate_games_carousel(size_t selected, size_t count, unsigned direction) {
+    if(!count)
+        return 0;
+    if(direction == UI_LEFT)
+        return selected ? selected - 1 : count - 1;
+    if(direction == UI_RIGHT)
+        return (selected + 1) % count;
+    if(direction == UI_UP)
+        return selected >= RECEIVER_UI_CAROUSEL_PAGE ? selected - RECEIVER_UI_CAROUSEL_PAGE : 0;
+    if(direction == UI_DOWN)
+        return selected + RECEIVER_UI_CAROUSEL_PAGE < count ?
+            selected + RECEIVER_UI_CAROUSEL_PAGE : count - 1;
     return selected;
 }
 
@@ -1662,13 +1686,36 @@ size_t receiver_ui_visible_grid_games(const struct receiver_ui *ui,
                                       uint16_t out[RECEIVER_UI_GRID_VISIBLE]) {
     if(!ui || !out || ui->tab != UI_TAB_GAMES ||
        ui->games_view == UI_GAMES_COLLECTIONS ||
-       ui->games_layout != RECEIVER_GAMES_LAYOUT_GRID ||
        !ui->visible_count)
         return 0;
-    size_t n = 0;
-    for(size_t i = 0; i < RECEIVER_UI_GRID_VISIBLE && ui->scroll + i < ui->visible_count; ++i)
-        out[n++] = ui->visible[ui->scroll + i];
-    return n;
+    if(ui->games_layout == RECEIVER_GAMES_LAYOUT_GRID) {
+        size_t n = 0;
+        for(size_t i = 0; i < RECEIVER_UI_GRID_VISIBLE && ui->scroll + i < ui->visible_count; ++i)
+            out[n++] = ui->visible[ui->scroll + i];
+        return n;
+    }
+    if(ui->games_layout == RECEIVER_GAMES_LAYOUT_LARGE) {
+        size_t n = 0;
+        for(size_t i = 0; i < RECEIVER_UI_LARGE_VISIBLE && ui->scroll + i < ui->visible_count; ++i)
+            out[n++] = ui->visible[ui->scroll + i];
+        return n;
+    }
+    if(ui->games_layout == RECEIVER_GAMES_LAYOUT_CAROUSEL) {
+        if(ui->selected >= ui->visible_count)
+            return 0;
+        size_t n = 0;
+        out[n++] = ui->visible[ui->selected];
+        if(ui->visible_count > 1) {
+            size_t prev = ui->selected ? ui->selected - 1 : ui->visible_count - 1;
+            out[n++] = ui->visible[prev];
+        }
+        if(ui->visible_count > 2) {
+            size_t next = (ui->selected + 1) % ui->visible_count;
+            out[n++] = ui->visible[next];
+        }
+        return n;
+    }
+    return 0;
 }
 
 static void apply_filter_in_options(struct receiver_ui *ui, size_t filter) {
@@ -1874,7 +1921,13 @@ struct receiver_ui_event receiver_ui_update(struct receiver_ui *ui, unsigned but
         else if(direction) {
             size_t next;
             if(ui->games_layout == RECEIVER_GAMES_LAYOUT_GRID)
-                next = navigate_games_grid(ui->selected, ui->visible_count, direction);
+                next = navigate_games_grid_cols(ui->selected, ui->visible_count,
+                                                RECEIVER_UI_GRID_COLS, direction);
+            else if(ui->games_layout == RECEIVER_GAMES_LAYOUT_LARGE)
+                next = navigate_games_grid_cols(ui->selected, ui->visible_count,
+                                                RECEIVER_UI_LARGE_COLS, direction);
+            else if(ui->games_layout == RECEIVER_GAMES_LAYOUT_CAROUSEL)
+                next = navigate_games_carousel(ui->selected, ui->visible_count, direction);
             else if(ui->games_layout == RECEIVER_GAMES_LAYOUT_COMPACT)
                 next = navigate_list(ui->selected, ui->visible_count,
                                      RECEIVER_UI_COMPACT_ROWS, direction);

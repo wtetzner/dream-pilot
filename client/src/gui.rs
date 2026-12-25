@@ -4765,7 +4765,7 @@ impl App {
         .height(Length::Fill);
 
         let right = panel(self.console_game_details(console))
-            .width(282)
+            .width(305)
             .height(Length::Fill);
 
         row![left, right]
@@ -4795,6 +4795,7 @@ impl App {
             col = col.push(
                 container(pixel_art::cover_view(
                     cover,
+                    256.0,
                     2.0,
                     Some(Color::from_rgb(0.28, 0.33, 0.42)),
                     Some(Color::from_rgb(0.12, 0.15, 0.21)),
@@ -6739,6 +6740,7 @@ impl App {
             body = body.push(
                 container(pixel_art::cover_view(
                     &cover.preview,
+                    256.0,
                     2.0,
                     Some(Color::from_rgb(0.28, 0.33, 0.42)),
                     Some(Color::from_rgb(0.12, 0.15, 0.21)),

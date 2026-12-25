@@ -1,12 +1,14 @@
 use crate::vmu_icon::VmuAppearance;
 use crate::vmu_ops::{PixelImage, VmuIconArt};
+use iced::advanced::image as adv_image;
 use iced::advanced::layout::{self, Layout};
-use iced::advanced::renderer::{self, Quad};
+use iced::advanced::renderer;
 use iced::advanced::widget::Tree;
 use iced::advanced::Widget;
-use iced::{mouse, Border, Color, Element, Length, Rectangle, Shadow, Size};
+use iced::widget::{container, image};
+use iced::{mouse, Border, Color, ContentFit, Element, Length, Rectangle, Size};
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Mutex, OnceLock};
 
 pub(super) const VMU_SHELL_W: u32 = 48;
 pub(super) const VMU_SHELL_H: u32 = 74;
@@ -479,100 +481,6 @@ pub(super) fn render_vmu_shell_empty(warning: bool) -> PixelImage {
     shell.into_image()
 }
 
-#[derive(Clone, Copy)]
-struct PixelRect {
-    x: u16,
-    y: u16,
-    w: u16,
-    h: u16,
-    color: Color,
-}
-
-struct PixelSprite {
-    width: u32,
-    height: u32,
-    rects: Vec<PixelRect>,
-}
-
-impl PixelSprite {
-    /// Merge adjacent identical-color opaque/translucent pixels into maximal 2D rectangles.
-    /// Produces bit-for-bit identical output while reducing tiny-skia fill_quad calls by 3–10x.
-    fn from_image(image: &PixelImage) -> Self {
-        let w = image.width as usize;
-        let h = image.height as usize;
-        if w == 0 || h == 0 || image.rgba.len() < w * h * 4 {
-            return Self {
-                width: image.width,
-                height: image.height,
-                rects: Vec::new(),
-            };
-        }
-        let mut visited = vec![false; w * h];
-        let mut rects = Vec::new();
-        for y in 0..h {
-            let row_off = y * w;
-            let mut x = 0usize;
-            while x < w {
-                if visited[row_off + x] {
-                    x += 1;
-                    continue;
-                }
-                let off = (row_off + x) * 4;
-                let px = [
-                    image.rgba[off],
-                    image.rgba[off + 1],
-                    image.rgba[off + 2],
-                    image.rgba[off + 3],
-                ];
-                if px[3] == 0 {
-                    x += 1;
-                    continue;
-                }
-                let mut end_x = x + 1;
-                while end_x < w && !visited[row_off + end_x] {
-                    let next = (row_off + end_x) * 4;
-                    if image.rgba[next..next + 4] == px {
-                        end_x += 1;
-                    } else {
-                        break;
-                    }
-                }
-                let mut end_y = y + 1;
-                'rows: while end_y < h {
-                    let r_off = end_y * w;
-                    for cx in x..end_x {
-                        if visited[r_off + cx] {
-                            break 'rows;
-                        }
-                        let next = (r_off + cx) * 4;
-                        if image.rgba[next..next + 4] != px {
-                            break 'rows;
-                        }
-                    }
-                    end_y += 1;
-                }
-                for py in y..end_y {
-                    let r_off = py * w;
-                    visited[r_off + x..r_off + end_x].fill(true);
-                }
-                rects.push(PixelRect {
-                    x: x as u16,
-                    y: y as u16,
-                    w: (end_x - x) as u16,
-                    h: (end_y - y) as u16,
-                    color: Color::from_rgba8(px[0], px[1], px[2], px[3] as f32 / 255.0),
-                });
-                x = end_x;
-            }
-        }
-        Self {
-            width: image.width,
-            height: image.height,
-            rects,
-        }
-    }
-}
-
 fn hash_bytes_128(bytes: &[u8]) -> (u64, u64) {
     let mut h1: u64 = 0xcbf2_9ce4_8422_2325;
     let mut h2: u64 = 0x8422_2325_cbf2_9ce4;
@@ -584,81 +492,34 @@ fn hash_bytes_128(bytes: &[u8]) -> (u64, u64) {
     (h1, h2)
 }
 
-fn cached_sprite(image: &PixelImage) -> Arc<PixelSprite> {
-    static CACHE: OnceLock<Mutex<HashMap<(u32, u32, u64, u64), Arc<PixelSprite>>>> =
-        OnceLock::new();
-    let (h1, h2) = hash_bytes_128(&image.rgba);
-    let key = (image.width, image.height, h1, h2);
+fn handle_from_pixel_image(img: &PixelImage) -> image::Handle {
+    let expected = (img.width as usize).saturating_mul(img.height as usize).saturating_mul(4);
+    if img.width == 0 || img.height == 0 || img.rgba.len() < expected {
+        return image::Handle::from_rgba(1, 1, vec![0u8; 4]);
+    }
+    image::Handle::from_rgba(img.width, img.height, img.rgba[..expected].to_vec())
+}
+
+/// Cache Iced RGBA `Handle`s by content hash so `iced_tiny_skia` allocates each
+/// premultiplied pixmap once and blits it in a single SIMD `draw_pixmap` call.
+fn cached_handle(img: &PixelImage) -> image::Handle {
+    static CACHE: OnceLock<Mutex<HashMap<(u32, u32, u64, u64), image::Handle>>> = OnceLock::new();
+    let (h1, h2) = hash_bytes_128(&img.rgba);
+    let key = (img.width, img.height, h1, h2);
     let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
     if let Ok(guard) = cache.lock() {
-        if let Some(sprite) = guard.get(&key) {
-            return Arc::clone(sprite);
+        if let Some(handle) = guard.get(&key) {
+            return handle.clone();
         }
     }
-    let sprite = Arc::new(PixelSprite::from_image(image));
+    let handle = handle_from_pixel_image(img);
     if let Ok(mut guard) = cache.lock() {
         if guard.len() >= 256 {
             guard.clear();
         }
-        guard.insert(key, Arc::clone(&sprite));
+        guard.insert(key, handle.clone());
     }
-    sprite
-}
-
-/// Downsample a 160x160 cover into a compact 80x80 RGB555 display sprite (rendered at 2x = 160x160)
-/// so software tiny-skia rendering stays fast even for detailed photographic cover art.
-fn cached_cover_sprite(image: &PixelImage) -> Arc<PixelSprite> {
-    static CACHE: OnceLock<Mutex<HashMap<(u32, u32, u64, u64), Arc<PixelSprite>>>> =
-        OnceLock::new();
-    let (h1, h2) = hash_bytes_128(&image.rgba);
-    let key = (image.width, image.height, h1, h2);
-    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-    if let Ok(guard) = cache.lock() {
-        if let Some(sprite) = guard.get(&key) {
-            return Arc::clone(sprite);
-        }
-    }
-    let w = image.width as usize;
-    let h = image.height as usize;
-    let dw = (w / 2).max(1);
-    let dh = (h / 2).max(1);
-    let mut rgba = vec![0u8; dw * dh * 4];
-    if w >= 2 && h >= 2 && image.rgba.len() >= w * h * 4 {
-        for by in 0..dh {
-            for bx in 0..dw {
-                let mut r = 0u32;
-                let mut g = 0u32;
-                let mut b = 0u32;
-                for dy in 0..2 {
-                    for dx in 0..2 {
-                        let off = ((by * 2 + dy) * w + (bx * 2 + dx)) * 4;
-                        r += image.rgba[off] as u32;
-                        g += image.rgba[off + 1] as u32;
-                        b += image.rgba[off + 2] as u32;
-                    }
-                }
-                // Quantize gently to 5-bit/channel to encourage 2D rectangle merging.
-                let qr = (((r / 4) >> 3) << 3) as u8;
-                let qg = (((g / 4) >> 3) << 3) as u8;
-                let qb = (((b / 4) >> 3) << 3) as u8;
-                let dst = (by * dw + bx) * 4;
-                rgba[dst..dst + 4].copy_from_slice(&[qr, qg, qb, 255]);
-            }
-        }
-    }
-    let small = PixelImage {
-        width: dw as u32,
-        height: dh as u32,
-        rgba,
-    };
-    let sprite = Arc::new(PixelSprite::from_image(&small));
-    if let Ok(mut guard) = cache.lock() {
-        if guard.len() >= 128 {
-            guard.clear();
-        }
-        guard.insert(key, Arc::clone(&sprite));
-    }
-    sprite
+    handle
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -672,20 +533,19 @@ fn cached_vmu_shell(
     app: &VmuAppearance,
     icon: Option<&VmuIconArt>,
     checkerboard: bool,
-) -> Arc<PixelSprite> {
-    static CACHE: OnceLock<Mutex<Vec<(ShellCacheKey, Arc<PixelSprite>)>>> = OnceLock::new();
+) -> (image::Handle, u32, u32) {
+    static CACHE: OnceLock<Mutex<Vec<(ShellCacheKey, image::Handle, u32, u32)>>> = OnceLock::new();
     let cache = CACHE.get_or_init(|| Mutex::new(Vec::new()));
     if let Ok(guard) = cache.lock() {
-        if let Some((_, sprite)) = guard.iter().find(|(k, _)| {
-            k.app == *app
-                && k.checkerboard == checkerboard
-                && k.icon.as_ref() == icon
+        if let Some((_, handle, w, h)) = guard.iter().find(|(k, _, _, _)| {
+            k.app == *app && k.checkerboard == checkerboard && k.icon.as_ref() == icon
         }) {
-            return Arc::clone(sprite);
+            return (handle.clone(), *w, *h);
         }
     }
     let img = render_vmu_shell(app, icon, checkerboard);
-    let sprite = Arc::new(PixelSprite::from_image(&img));
+    let (w, h) = (img.width, img.height);
+    let handle = handle_from_pixel_image(&img);
     if let Ok(mut guard) = cache.lock() {
         if guard.len() >= 64 {
             guard.remove(0);
@@ -696,41 +556,83 @@ fn cached_vmu_shell(
                 icon: icon.cloned(),
                 checkerboard,
             },
-            Arc::clone(&sprite),
+            handle.clone(),
+            w,
+            h,
         ));
     }
-    sprite
+    (handle, w, h)
 }
 
-fn cached_vmu_shell_empty(warning: bool) -> Arc<PixelSprite> {
-    static EMPTY: OnceLock<Arc<PixelSprite>> = OnceLock::new();
-    static WARN: OnceLock<Arc<PixelSprite>> = OnceLock::new();
+fn cached_vmu_shell_empty(warning: bool) -> (image::Handle, u32, u32) {
+    static EMPTY: OnceLock<(image::Handle, u32, u32)> = OnceLock::new();
+    static WARN: OnceLock<(image::Handle, u32, u32)> = OnceLock::new();
     let slot = if warning { &WARN } else { &EMPTY };
-    Arc::clone(slot.get_or_init(|| Arc::new(PixelSprite::from_image(&render_vmu_shell_empty(warning)))))
+    let (handle, w, h) = slot.get_or_init(|| {
+        let img = render_vmu_shell_empty(warning);
+        let (w, h) = (img.width, img.height);
+        (handle_from_pixel_image(&img), w, h)
+    });
+    (handle.clone(), *w, *h)
 }
 
-pub(super) struct PixelArt {
-    sprite: Arc<PixelSprite>,
-    scale: f32,
+fn framed_image<'a, Message: 'a>(
+    handle: image::Handle,
+    width: f32,
+    height: f32,
+    filter: image::FilterMethod,
     padding: f32,
     background: Option<Color>,
     border_color: Option<Color>,
+) -> Element<'a, Message> {
+    let widget = image(handle)
+        .width(Length::Fixed(width))
+        .height(Length::Fixed(height))
+        .content_fit(ContentFit::Fill)
+        .filter_method(filter);
+    if padding > 0.0 || background.is_some() || border_color.is_some() {
+        let border = match border_color {
+            Some(color) => Border {
+                color,
+                width: 1.0,
+                radius: 5.0.into(),
+            },
+            None => Border {
+                radius: 5.0.into(),
+                ..Border::default()
+            },
+        };
+        container(widget)
+            .padding(padding)
+            .style(move |_| container::Style {
+                background: background.map(Into::into),
+                border,
+                ..container::Style::default()
+            })
+            .into()
+    } else {
+        widget.into()
+    }
 }
 
 pub(super) fn view<'a, Message: 'a>(
-    image: PixelImage,
+    img: PixelImage,
     scale: f32,
     padding: f32,
     background: Option<Color>,
     border_color: Option<Color>,
 ) -> Element<'a, Message> {
-    Element::new(PixelArt {
-        sprite: cached_sprite(&image),
-        scale,
+    let w = img.width as f32 * scale;
+    let h = img.height as f32 * scale;
+    framed_image(
+        cached_handle(&img),
+        w,
+        h,
+        image::FilterMethod::Nearest,
         padding,
         background,
         border_color,
-    })
+    )
 }
 
 pub(super) fn vmu_shell_view<'a, Message: 'a>(
@@ -742,13 +644,16 @@ pub(super) fn vmu_shell_view<'a, Message: 'a>(
     background: Option<Color>,
     border_color: Option<Color>,
 ) -> Element<'a, Message> {
-    Element::new(PixelArt {
-        sprite: cached_vmu_shell(app, icon, checkerboard),
-        scale,
+    let (handle, w, h) = cached_vmu_shell(app, icon, checkerboard);
+    framed_image(
+        handle,
+        w as f32 * scale,
+        h as f32 * scale,
+        image::FilterMethod::Nearest,
         padding,
         background,
         border_color,
-    })
+    )
 }
 
 pub(super) fn vmu_shell_empty_view<'a, Message: 'a>(
@@ -758,112 +663,35 @@ pub(super) fn vmu_shell_empty_view<'a, Message: 'a>(
     background: Option<Color>,
     border_color: Option<Color>,
 ) -> Element<'a, Message> {
-    Element::new(PixelArt {
-        sprite: cached_vmu_shell_empty(warning),
-        scale,
+    let (handle, w, h) = cached_vmu_shell_empty(warning);
+    framed_image(
+        handle,
+        w as f32 * scale,
+        h as f32 * scale,
+        image::FilterMethod::Nearest,
         padding,
         background,
         border_color,
-    })
+    )
 }
 
+/// Display full-resolution game cover art via Iced's native bitmap image widget.
 pub(super) fn cover_view<'a, Message: 'a>(
-    image: &PixelImage,
+    img: &PixelImage,
+    display_size: f32,
     padding: f32,
     border_color: Option<Color>,
     background: Option<Color>,
 ) -> Element<'a, Message> {
-    Element::new(PixelArt {
-        sprite: cached_cover_sprite(image),
-        scale: 2.0,
+    framed_image(
+        cached_handle(img),
+        display_size,
+        display_size,
+        image::FilterMethod::Linear,
         padding,
         background,
         border_color,
-    })
-}
-
-impl<Message, Theme, Renderer> Widget<Message, Theme, Renderer> for PixelArt
-where
-    Renderer: iced::advanced::Renderer,
-{
-    fn size(&self) -> Size<Length> {
-        let w = self.sprite.width as f32 * self.scale + self.padding * 2.0;
-        let h = self.sprite.height as f32 * self.scale + self.padding * 2.0;
-        Size::new(Length::Fixed(w), Length::Fixed(h))
-    }
-
-    fn layout(
-        &mut self,
-        _tree: &mut Tree,
-        _renderer: &Renderer,
-        limits: &layout::Limits,
-    ) -> layout::Node {
-        let w = self.sprite.width as f32 * self.scale + self.padding * 2.0;
-        let h = self.sprite.height as f32 * self.scale + self.padding * 2.0;
-        layout::Node::new(limits.resolve(Length::Fixed(w), Length::Fixed(h), Size::new(w, h)))
-    }
-
-    fn draw(
-        &self,
-        _tree: &Tree,
-        renderer: &mut Renderer,
-        _theme: &Theme,
-        _style: &renderer::Style,
-        layout: Layout<'_>,
-        _cursor: mouse::Cursor,
-        viewport: &Rectangle,
-    ) {
-        let bounds = layout.bounds();
-        let Some(clip) = bounds.intersection(viewport) else {
-            return;
-        };
-        let origin_x = bounds.x + self.padding;
-        let origin_y = bounds.y + self.padding;
-        let scale = self.scale;
-
-        // Isolate each sprite into its own bounded layer so damage diffing skips
-        // untouched sprites in O(1) and animations cannot shift subsequent quad indices.
-        renderer.with_layer(clip, |renderer| {
-            if self.background.is_some() || self.border_color.is_some() {
-                let border = match self.border_color {
-                    Some(color) => Border {
-                        color,
-                        width: 1.0,
-                        radius: 5.0.into(),
-                    },
-                    None => Border {
-                        radius: 5.0.into(),
-                        ..Border::default()
-                    },
-                };
-                renderer.fill_quad(
-                    Quad {
-                        bounds,
-                        border,
-                        shadow: Shadow::default(),
-                        snap: true,
-                    },
-                    self.background.unwrap_or(Color::TRANSPARENT),
-                );
-            }
-            for rect in &self.sprite.rects {
-                renderer.fill_quad(
-                    Quad {
-                        bounds: Rectangle {
-                            x: origin_x + rect.x as f32 * scale,
-                            y: origin_y + rect.y as f32 * scale,
-                            width: rect.w as f32 * scale,
-                            height: rect.h as f32 * scale,
-                        },
-                        border: Border::default(),
-                        shadow: Shadow::default(),
-                        snap: true,
-                    },
-                    rect.color,
-                );
-            }
-        });
-    }
+    )
 }
 
 const ICON_GRID: usize = 32;
@@ -932,13 +760,41 @@ fn refresh_icon_mask() -> &'static [u8; ICON_GRID * ICON_GRID] {
     })
 }
 
+fn cached_refresh_handle(rgba8: [u8; 4]) -> image::Handle {
+    static CACHE: OnceLock<Mutex<HashMap<[u8; 4], image::Handle>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(guard) = cache.lock() {
+        if let Some(handle) = guard.get(&rgba8) {
+            return handle.clone();
+        }
+    }
+    let mask = refresh_icon_mask();
+    let mut pixels = vec![0u8; ICON_GRID * ICON_GRID * 4];
+    for (i, &alpha) in mask.iter().enumerate() {
+        let a = ((alpha as u32 * rgba8[3] as u32 + 127) / 255) as u8;
+        let off = i * 4;
+        pixels[off] = rgba8[0];
+        pixels[off + 1] = rgba8[1];
+        pixels[off + 2] = rgba8[2];
+        pixels[off + 3] = a;
+    }
+    let handle = image::Handle::from_rgba(ICON_GRID as u32, ICON_GRID as u32, pixels);
+    if let Ok(mut guard) = cache.lock() {
+        if guard.len() >= 16 {
+            guard.clear();
+        }
+        guard.insert(rgba8, handle.clone());
+    }
+    handle
+}
+
 struct RefreshIcon {
     size: f32,
 }
 
 impl<Message, Theme, Renderer> Widget<Message, Theme, Renderer> for RefreshIcon
 where
-    Renderer: renderer::Renderer,
+    Renderer: adv_image::Renderer<Handle = image::Handle>,
 {
     fn size(&self) -> Size<Length> {
         Size::new(Length::Fixed(self.size), Length::Fixed(self.size))
@@ -971,44 +827,19 @@ where
         let Some(clip) = bounds.intersection(viewport) else {
             return;
         };
-        let mask = refresh_icon_mask();
-        let cell = self.size / ICON_GRID as f32;
-        let base = style.text_color;
-
-        renderer.with_layer(clip, |renderer| {
-            for y in 0..ICON_GRID {
-                let mut x = 0usize;
-                while x < ICON_GRID {
-                    let alpha = mask[y * ICON_GRID + x];
-                    if alpha == 0 {
-                        x += 1;
-                        continue;
-                    }
-                    let mut end = x + 1;
-                    while end < ICON_GRID && mask[y * ICON_GRID + end] == alpha {
-                        end += 1;
-                    }
-                    renderer.fill_quad(
-                        Quad {
-                            bounds: Rectangle {
-                                x: bounds.x + x as f32 * cell,
-                                y: bounds.y + y as f32 * cell,
-                                width: (end - x) as f32 * cell,
-                                height: cell,
-                            },
-                            border: Border::default(),
-                            shadow: Shadow::default(),
-                            snap: false,
-                        },
-                        Color {
-                            a: base.a * (alpha as f32 / 255.0),
-                            ..base
-                        },
-                    );
-                    x = end;
-                }
-            }
-        });
+        let c = style.text_color;
+        let rgba8 = [
+            (c.r * 255.0).round().clamp(0.0, 255.0) as u8,
+            (c.g * 255.0).round().clamp(0.0, 255.0) as u8,
+            (c.b * 255.0).round().clamp(0.0, 255.0) as u8,
+            (c.a * 255.0).round().clamp(0.0, 255.0) as u8,
+        ];
+        let handle = cached_refresh_handle(rgba8);
+        renderer.draw_image(
+            adv_image::Image::new(handle).filter_method(image::FilterMethod::Linear),
+            bounds,
+            clip,
+        );
     }
 }
 
@@ -1115,43 +946,27 @@ mod tests {
     }
 
     #[test]
-    fn merges_vmu_shell_into_compact_2d_rectangles() {
-        let img = render_vmu_shell_empty(false);
-        let sprite = PixelSprite::from_image(&img);
-        assert!(
-            sprite.rects.len() < 220,
-            "expected compact 2D merge (<220 rects), got {}",
-            sprite.rects.len()
-        );
-        // Reconstruct pixel grid from merged rects and verify exact pixel-for-pixel match.
-        let mut rebuilt = vec![[0u8; 4]; (img.width * img.height) as usize];
-        let mut covered = vec![0u32; (img.width * img.height) as usize];
-        for r in &sprite.rects {
-            let rgba = [
-                (r.color.r * 255.0).round() as u8,
-                (r.color.g * 255.0).round() as u8,
-                (r.color.b * 255.0).round() as u8,
-                (r.color.a * 255.0).round() as u8,
-            ];
-            for y in r.y..r.y + r.h {
-                for x in r.x..r.x + r.w {
-                    let idx = y as usize * img.width as usize + x as usize;
-                    covered[idx] += 1;
-                    rebuilt[idx] = rgba;
-                }
+    fn caches_rgba_image_handles_by_content_identity() {
+        let img_a = render_vmu_shell_empty(false);
+        let img_b = render_vmu_shell_empty(false);
+        let img_c = render_vmu_shell_empty(true);
+        let h_a = cached_handle(&img_a);
+        let h_b = cached_handle(&img_b);
+        let h_c = cached_handle(&img_c);
+        assert_eq!(h_a.id(), h_b.id());
+        assert_ne!(h_a.id(), h_c.id());
+
+        let cover = PixelImage {
+            width: 256,
+            height: 256,
+            rgba: vec![128; 256 * 256 * 4],
+        };
+        let handle = cached_handle(&cover);
+        match handle {
+            image::Handle::Rgba { width, height, .. } => {
+                assert_eq!((width, height), (256, 256));
             }
-        }
-        for y in 0..img.height {
-            for x in 0..img.width {
-                let idx = (y * img.width + x) as usize;
-                let expected = px(&img, x, y);
-                if expected[3] == 0 {
-                    assert_eq!(covered[idx], 0, "transparent pixel ({x},{y}) covered");
-                } else {
-                    assert_eq!(covered[idx], 1, "pixel ({x},{y}) covered != 1 time");
-                    assert_eq!(rebuilt[idx], expected, "pixel ({x},{y}) mismatch");
-                }
-            }
+            _ => panic!("expected RGBA handle"),
         }
     }
 }

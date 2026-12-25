@@ -444,7 +444,7 @@ enum Transfer {
         #[arg(long, value_name = "STATE")]
         force_vga: Option<ToggleSetting>,
 
-        /// Set default Dreamcast Games tab layout (list, grid, or compact).
+        /// Set default Dreamcast Games tab layout (list, grid, compact, carousel, or large).
         #[arg(long, value_name = "VIEW", value_parser = system::GamesLayout::parse)]
         games_view: Option<system::GamesLayout>,
 

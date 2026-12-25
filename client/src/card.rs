@@ -50,7 +50,7 @@ pub(super) struct CardCover {
 
 impl CardCover {
     fn from_rgba(img: &RgbaImage) -> Self {
-        let rgba = artwork::prepare_cover_160(img);
+        let rgba = artwork::prepare_cover_256(img);
         let preview = artwork::rgba_to_pixel_image(&rgba);
         let thumb = artwork::make_cover_thumb(&rgba, 28);
         Self {
@@ -1931,16 +1931,16 @@ impl Card {
             return Err("GDEMU catalog exceeds the 16 MiB menu capacity".into());
         }
 
-        let mut vq_entries = Vec::new();
-        for (index, game) in self.games.iter().enumerate() {
-            if let Some(cover) = &game.cover {
-                vq_entries.push((index as u32, artwork::encode_vq_160(&cover.rgba)));
-            }
-        }
-        let artwork_bin = if vq_entries.is_empty() {
+        let cover_refs: Vec<(u32, &RgbaImage)> = self
+            .games
+            .iter()
+            .enumerate()
+            .filter_map(|(index, game)| game.cover.as_ref().map(|c| (index as u32, &c.rgba)))
+            .collect();
+        let artwork_bin = if cover_refs.is_empty() {
             None
         } else {
-            Some(artwork::build_artwork_bin(&vq_entries))
+            Some(artwork::encode_artwork_bin_parallel(&cover_refs))
         };
 
         // A previous save may have been interrupted after a game was swapped

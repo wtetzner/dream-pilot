@@ -140,7 +140,7 @@ static size_t find_zone(const char *name) {
 
 static enum receiver_settings_status save_zone(size_t zone) {
     return receiver_settings_save(&(struct receiver_preferences){
-        .zone = zone, .checkpoint = true, .ntp_enabled = true,
+        .zone = zone, .checkpoint = true, .ntp_enabled = true, .force_vga = true,
     });
 }
 
@@ -392,7 +392,7 @@ static void test_preference_upgrade(void) {
     memcpy(before, flash, sizeof(flash));
     expect_preferences(zone, false, true);
     struct receiver_preferences prefs = {
-        .zone = zone, .checkpoint = false, .ntp_enabled = true,
+        .zone = zone, .checkpoint = false, .ntp_enabled = true, .force_vga = true,
     };
     assert(receiver_settings_save(&prefs) == RECEIVER_SETTINGS_OK && write_calls == writes);
 
@@ -436,9 +436,17 @@ static void test_preference_upgrade(void) {
 
     prefs.zone = find_zone("UTC-08:00");
     prefs.force_vga = false;
-    prefs.games_layout = RECEIVER_GAMES_LAYOUT_COMPACT;
+    prefs.games_layout = RECEIVER_GAMES_LAYOUT_LARGE;
     assert(receiver_settings_save(&prefs) == RECEIVER_SETTINGS_OK);
     expect_preferences(prefs.zone, false, false);
+    assert(receiver_settings_load(&loaded) == RECEIVER_SETTINGS_OK);
+    assert(!loaded.force_vga && loaded.games_layout == RECEIVER_GAMES_LAYOUT_LARGE);
+    prefs.games_layout = RECEIVER_GAMES_LAYOUT_CAROUSEL;
+    assert(receiver_settings_save(&prefs) == RECEIVER_SETTINGS_OK);
+    assert(receiver_settings_load(&loaded) == RECEIVER_SETTINGS_OK);
+    assert(loaded.games_layout == RECEIVER_GAMES_LAYOUT_CAROUSEL);
+    prefs.games_layout = RECEIVER_GAMES_LAYOUT_COMPACT;
+    assert(receiver_settings_save(&prefs) == RECEIVER_SETTINGS_OK);
     assert(receiver_settings_load(&loaded) == RECEIVER_SETTINGS_OK);
     assert(!loaded.force_vga && loaded.games_layout == RECEIVER_GAMES_LAYOUT_COMPACT);
     prefs.checkpoint = true;
@@ -467,7 +475,7 @@ static void test_preference_upgrade(void) {
     writes = write_calls;
     assert(receiver_settings_load(&prefs) == RECEIVER_SETTINGS_INVALID);
     assert(prefs.zone == 0 && prefs.checkpoint && prefs.ntp_enabled &&
-           !prefs.force_vga && prefs.games_layout == RECEIVER_GAMES_LAYOUT_LIST);
+           prefs.force_vga && prefs.games_layout == RECEIVER_GAMES_LAYOUT_LIST);
     assert(receiver_settings_save(&prefs) == RECEIVER_SETTINGS_INVALID && write_calls == writes);
 
     record[2 + 59] = 1;
@@ -476,14 +484,13 @@ static void test_preference_upgrade(void) {
     assert(receiver_settings_load(&prefs) == RECEIVER_SETTINGS_INVALID);
     assert(receiver_settings_save(&prefs) == RECEIVER_SETTINGS_INVALID && write_calls == writes);
 
-    /* Reject out-of-range v4 options (layout=3 or reserved bits). */
+    /* Reject out-of-range v4 options (layout=5 or reserved bits). */
     record[2 + 58] = 1;
-    record[2 + 57] = 0x06;
+    record[2 + 57] = (5u << 1);
     put16(record + 62, crc16(record, 62));
     assert(receiver_settings_load(&prefs) == RECEIVER_SETTINGS_INVALID);
     assert(receiver_settings_save(&prefs) == RECEIVER_SETTINGS_INVALID && write_calls == writes);
-
-    record[2 + 57] = 0x08;
+    record[2 + 57] = 0x10;
     put16(record + 62, crc16(record, 62));
     assert(receiver_settings_load(&prefs) == RECEIVER_SETTINGS_INVALID);
     assert(receiver_settings_save(&prefs) == RECEIVER_SETTINGS_INVALID && write_calls == writes);

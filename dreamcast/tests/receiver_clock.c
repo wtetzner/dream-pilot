@@ -33,7 +33,7 @@ static struct sockaddr_in sent_to;
 static size_t stored_zone;
 static bool stored_checkpoint = true;
 static bool stored_ntp = true;
-static bool stored_force_vga = false;
+static bool stored_force_vga = true;
 static uint8_t stored_games_layout = RECEIVER_GAMES_LAYOUT_LIST;
 static unsigned checkpoint_writes;
 static int64_t checkpoint_time;

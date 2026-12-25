@@ -977,10 +977,44 @@ static void check_games_sort_jump_and_views(void) {
     no_action(receiver_ui_key_event(&ui, UI_KEY_CHAR, 'b', false));
     assert(ui.selected == 1 && ui.visible[ui.selected] == 2);
 
-    /* Non-VGA filter via Start Options -> Filter row. */
+    /* Non-VGA filter via Start Options -> Filter row, also verify Carousel & Large views. */
     no_action(tap(&ui, UI_START, false, false));
     no_action(tap(&ui, UI_DOWN, false, false)); /* 1: View */
     no_action(tap(&ui, UI_RIGHT, false, false)); /* Compact */
+    assert(ui.games_layout == RECEIVER_GAMES_LAYOUT_COMPACT);
+    no_action(tap(&ui, UI_RIGHT, false, false)); /* Carousel */
+    assert(ui.games_layout == RECEIVER_GAMES_LAYOUT_CAROUSEL);
+    no_action(tap(&ui, UI_B, false, false));
+    /* Carousel navigation: Left/Right step 1 with wrap, Down jumps +5, visible covers = [cur, prev, next]. */
+    assert(ui.selected == 1);
+    assert(receiver_ui_visible_grid_games(&ui, grid_ids) == 3);
+    assert(grid_ids[0] == ui.visible[1] && grid_ids[1] == ui.visible[0] && grid_ids[2] == ui.visible[2]);
+    no_action(tap(&ui, UI_LEFT, false, false));
+    assert(ui.selected == 0);
+    no_action(tap(&ui, UI_LEFT, false, false));
+    assert(ui.selected == 5);
+    no_action(tap(&ui, UI_UP, false, false));
+    assert(ui.selected == 0);
+    no_action(tap(&ui, UI_DOWN, false, false));
+    assert(ui.selected == 5);
+
+    /* Large Covers (2-wide 256x256): Up/Down step by 2, scroll pair-aligned, 2 visible covers. */
+    no_action(tap(&ui, UI_START, false, false));
+    no_action(tap(&ui, UI_DOWN, false, false)); /* 1: View */
+    no_action(tap(&ui, UI_RIGHT, false, false)); /* Large Covers */
+    assert(ui.games_layout == RECEIVER_GAMES_LAYOUT_LARGE && ui.scroll == 4);
+    no_action(tap(&ui, UI_B, false, false));
+    assert(receiver_ui_visible_grid_games(&ui, grid_ids) == 2);
+    assert(grid_ids[0] == ui.visible[4] && grid_ids[1] == ui.visible[5]);
+    no_action(tap(&ui, UI_UP, false, false));
+    assert(ui.selected == 3 && ui.scroll == 2);
+    no_action(tap(&ui, UI_LEFT, false, false));
+    assert(ui.selected == 2 && ui.scroll == 2);
+
+    no_action(tap(&ui, UI_START, false, false));
+    no_action(tap(&ui, UI_DOWN, false, false)); /* 1: View */
+    no_action(tap(&ui, UI_LEFT, false, false)); /* Carousel */
+    no_action(tap(&ui, UI_LEFT, false, false)); /* Compact */
     assert(ui.games_layout == RECEIVER_GAMES_LAYOUT_COMPACT);
     no_action(tap(&ui, UI_DOWN, false, false)); /* 2: Sort */
     no_action(tap(&ui, UI_DOWN, false, false)); /* 3: Filter */
@@ -1046,34 +1080,34 @@ int main(void) {
     assert(event.action == UI_ACTION_LAUNCH && event.slot == 2);
 
     no_action(tap(&ui, UI_UP, false, false));
-    assert(ui.selected == 22 && ui.scroll == 16);
+    assert(ui.selected == 22 && ui.scroll == 23 - RECEIVER_UI_GAME_ROWS);
     no_action(tap(&ui, UI_DOWN, false, false));
     assert(ui.selected == 0 && ui.scroll == 0);
     no_action(tap(&ui, UI_RIGHT, false, false));
-    assert(ui.selected == 7 && ui.scroll == 1);
+    assert(ui.selected == RECEIVER_UI_GAME_ROWS && ui.scroll == 1);
     no_action(tap(&ui, UI_RIGHT, false, false));
-    assert(ui.selected == 14 && ui.scroll == 8);
+    assert(ui.selected == 2 * RECEIVER_UI_GAME_ROWS &&
+           ui.scroll == 2 * RECEIVER_UI_GAME_ROWS + 1 - RECEIVER_UI_GAME_ROWS);
     no_action(tap(&ui, UI_RIGHT, false, false));
-    assert(ui.selected == 21 && ui.scroll == 15);
-    no_action(tap(&ui, UI_RIGHT, false, false));
-    assert(ui.selected == 22 && ui.scroll == 16);
+    assert(ui.selected == 22 && ui.scroll == 23 - RECEIVER_UI_GAME_ROWS);
     no_action(tap(&ui, UI_LEFT, false, false));
-    assert(ui.selected == 15 && ui.scroll == 15);
+    assert(ui.selected == 22 - RECEIVER_UI_GAME_ROWS &&
+           ui.scroll == 22 - RECEIVER_UI_GAME_ROWS);
 
     no_action(tap(&ui, UI_DOWN, false, false));
-    assert(ui.selected == 16);
+    assert(ui.selected == 23 - RECEIVER_UI_GAME_ROWS);
     uint64_t start = time_ms;
     no_action(receiver_ui_update(&ui, UI_DOWN, start + 349, false, false, false, NULL));
-    assert(ui.selected == 16);
+    assert(ui.selected == 23 - RECEIVER_UI_GAME_ROWS);
     no_action(receiver_ui_update(&ui, UI_DOWN, start + 350, false, false, false, NULL));
-    assert(ui.selected == 17);
+    assert(ui.selected == 24 - RECEIVER_UI_GAME_ROWS);
     no_action(receiver_ui_update(&ui, UI_DOWN, start + 439, false, false, false, NULL));
-    assert(ui.selected == 17);
+    assert(ui.selected == 24 - RECEIVER_UI_GAME_ROWS);
     no_action(receiver_ui_update(&ui, UI_DOWN, start + 440, false, false, false, NULL));
-    assert(ui.selected == 18);
+    assert(ui.selected == 25 - RECEIVER_UI_GAME_ROWS);
     time_ms = start + 440;
     no_action(tap(&ui, UI_UP, false, true));
-    assert(ui.selected == 17);
+    assert(ui.selected == 24 - RECEIVER_UI_GAME_ROWS);
 
     no_action(tap(&ui, UI_X, false, false));
     assert(ui.games_view == UI_GAMES_LIST && ui.filter == UI_FILTER_FAVORITES &&

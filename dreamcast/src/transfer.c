@@ -697,18 +697,19 @@ static void handle_game_cover(struct connection *connection, const uint8_t heade
         reply(connection, false, "Not enough memory to read cover art.");
         return;
     }
-    if(!gdemu_read_cover_vq(index, vq)) {
+    size_t vq_bytes = gdemu_read_cover_vq(index, vq);
+    if(!vq_bytes) {
         free(vq);
         reply(connection, false, "Could not read cover art from the menu disc.");
         return;
     }
     char status[64];
-    snprintf(status, sizeof(status), "OK %u %08x\n", (unsigned)GDEMU_COVER_VQ_BYTES,
-             (unsigned)crc32(vq, GDEMU_COVER_VQ_BYTES));
+    snprintf(status, sizeof(status), "OK %u %08x\n", (unsigned)vq_bytes,
+             (unsigned)crc32(vq, vq_bytes));
     uint64_t deadline = timer_ms_gettime64() + connection->transfer_ms +
-                        (connection->transfer_ms == TRANSFER_MS ? 0 : GDEMU_COVER_VQ_BYTES / 2);
+                        (connection->transfer_ms == TRANSFER_MS ? 0 : vq_bytes / 2);
     if(!send_exact(connection, status, strlen(status), deadline, false) ||
-       !send_exact(connection, vq, GDEMU_COVER_VQ_BYTES, deadline, true))
+       !send_exact(connection, vq, vq_bytes, deadline, true))
         set_status("Cover art transfer incomplete or timed out");
     free(vq);
 }
@@ -2543,47 +2544,50 @@ static void build_ui_snapshot(struct receiver_ui_snapshot *snapshot,
 
 static void attach_ui_cover(const struct receiver_ui *ui,
                             struct receiver_ui_snapshot *snapshot) {
-    static bool loaded;
-    static size_t loaded_index;
-    static uint8_t loaded_vq[GDEMU_COVER_VQ_BYTES];
+    static uint8_t scratch_vq[GDEMU_COVER_VQ_BYTES];
 
     size_t count;
     const struct gdemu_game *games = gdemu_games(&count);
-    if(ui->games_layout == RECEIVER_GAMES_LAYOUT_GRID) {
+    if(ui->games_layout == RECEIVER_GAMES_LAYOUT_GRID ||
+       ui->games_layout == RECEIVER_GAMES_LAYOUT_CAROUSEL ||
+       ui->games_layout == RECEIVER_GAMES_LAYOUT_LARGE) {
         uint16_t visible_ids[RECEIVER_UI_GRID_VISIBLE];
         size_t n = receiver_ui_visible_grid_games(ui, visible_ids);
-        static uint8_t scratch_vq[GDEMU_COVER_VQ_BYTES];
         for(size_t i = 0; i < n; ++i) {
             size_t gidx = visible_ids[i];
             if(gidx >= count || !games[gidx].has_cover)
                 continue;
-            bool cached = gdemu_cached_cover_vq(gidx, scratch_vq);
-            if(!cached && !snapshot->launch_slot)
-                cached = gdemu_read_cover_vq(gidx, scratch_vq);
-            if(cached) {
+            size_t bytes = gdemu_cached_cover_vq(gidx, scratch_vq);
+            if(!bytes && !snapshot->launch_slot)
+                bytes = gdemu_read_cover_vq(gidx, scratch_vq);
+            if(bytes) {
                 snapshot->grid_cover_mask |= (uint8_t)(1u << i);
                 snapshot->grid_cover_indices[i] = (uint16_t)gidx;
+                snapshot->game_cover_bytes = (uint16_t)bytes;
             }
         }
         return;
     }
+
+    if(ui->games_layout != RECEIVER_GAMES_LAYOUT_LIST)
+        return;
 
     size_t sel;
     if(!receiver_ui_selected_game(ui, &sel))
         return;
     if(sel >= count || !games[sel].has_cover)
         return;
-    if(!loaded || loaded_index != sel) {
+    size_t bytes = gdemu_cached_cover_vq(sel, scratch_vq);
+    if(!bytes) {
         if(snapshot->launch_slot)
             return;
-        if(!gdemu_read_cover_vq(sel, loaded_vq))
+        bytes = gdemu_read_cover_vq(sel, scratch_vq);
+        if(!bytes)
             return;
-        loaded = true;
-        loaded_index = sel;
     }
     snapshot->has_game_cover = true;
-    snapshot->game_cover_index = (uint16_t)loaded_index;
-    memcpy(snapshot->game_cover_vq, loaded_vq, GDEMU_COVER_VQ_BYTES);
+    snapshot->game_cover_index = (uint16_t)sel;
+    snapshot->game_cover_bytes = (uint16_t)bytes;
 }
 
 static struct receiver_ui_event poll_keyboard(struct receiver_ui *ui, bool busy) {

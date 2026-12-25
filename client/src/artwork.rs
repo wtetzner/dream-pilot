@@ -1,16 +1,19 @@
 use crate::vmu_ops::PixelImage;
 use image::imageops::FilterType;
 use image::{ImageFormat, Rgba, RgbaImage};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::io::Cursor;
 use std::path::Path;
 
-pub(super) const COVER_SIZE: u32 = 160;
+pub(super) const COVER_SIZE: u32 = 256;
 pub(super) const COVER_VQ_CODEBOOK_BYTES: usize = 256 * 4 * 2;
 pub(super) const COVER_VQ_INDICES_BYTES: usize =
     ((COVER_SIZE / 2) * (COVER_SIZE / 2)) as usize;
 pub(super) const COVER_VQ_BYTES: usize = COVER_VQ_CODEBOOK_BYTES + COVER_VQ_INDICES_BYTES;
-pub(super) const ARTWORK_MAGIC: &[u8; 8] = b"DPART001";
+pub(super) const LEGACY_COVER_SIZE: u32 = 160;
+pub(super) const LEGACY_COVER_VQ_BYTES: usize =
+    COVER_VQ_CODEBOOK_BYTES + ((LEGACY_COVER_SIZE / 2) * (LEGACY_COVER_SIZE / 2)) as usize;
+pub(super) const ARTWORK_MAGIC: &[u8; 8] = b"DPART002";
 const BACKDROP_RGB: [u8; 3] = [31, 40, 55];
 
 pub(super) fn normalize_product_id(raw: &str) -> String {
@@ -334,8 +337,8 @@ pub(super) fn load_cover_bytes(bytes: &[u8], ext: Option<&str>) -> Result<RgbaIm
         .map_err(|e| format!("could not decode cover image: {e}"))
 }
 
-/// Normalize any image into a crisp opaque 160x160 square cover.
-pub(super) fn prepare_cover_160(src: &RgbaImage) -> RgbaImage {
+/// Normalize any image into a crisp opaque 256x256 square cover.
+pub(super) fn prepare_cover_256(src: &RgbaImage) -> RgbaImage {
     let (w, h) = src.dimensions();
     if w == 0 || h == 0 {
         return RgbaImage::from_pixel(
@@ -350,7 +353,9 @@ pub(super) fn prepare_cover_160(src: &RgbaImage) -> RgbaImage {
         COVER_SIZE,
         Rgba([BACKDROP_RGB[0], BACKDROP_RGB[1], BACKDROP_RGB[2], 255]),
     );
-    let (resized, ox, oy) = if (0.85..=1.18).contains(&ratio) {
+    let (resized, ox, oy) = if w == COVER_SIZE && h == COVER_SIZE {
+        (src.clone(), 0u32, 0u32)
+    } else if (0.85..=1.18).contains(&ratio) {
         (
             image::imageops::resize(src, COVER_SIZE, COVER_SIZE, FilterType::Lanczos3),
             0u32,
@@ -380,7 +385,7 @@ pub(super) fn prepare_cover_160(src: &RgbaImage) -> RgbaImage {
 }
 
 pub(super) fn encode_cover_png(src: &RgbaImage) -> Result<Vec<u8>, String> {
-    let cover = prepare_cover_160(src);
+    let cover = prepare_cover_256(src);
     let mut out = Cursor::new(Vec::new());
     cover
         .write_to(&mut out, ImageFormat::Png)
@@ -412,27 +417,99 @@ fn rgb565_to_rgb(word: u16) -> [u8; 3] {
     [r, g, b]
 }
 
-fn vec12_dist2(a: &[f32; 12], b: &[f32; 12]) -> f32 {
-    let mut sum = 0.0f32;
-    for i in 0..12 {
-        let d = a[i] - b[i];
-        sum += d * d;
+// Perceptual sqrt RGB weights (w^2 = [2, 4, 1]) preserve luma and crisp text edges.
+const WR: f32 = 1.4142135;
+const WG: f32 = 2.0;
+const WB: f32 = 1.0;
+
+#[inline]
+fn vec12_dist2_lt(a: &[f32; 12], b: &[f32; 12], limit: f32) -> Option<f32> {
+    let d0 = a[0] - b[0];
+    let d1 = a[1] - b[1];
+    let d2 = a[2] - b[2];
+    let d3 = a[3] - b[3];
+    let d4 = a[4] - b[4];
+    let d5 = a[5] - b[5];
+    let s0 = d0 * d0 + d1 * d1 + d2 * d2 + d3 * d3 + d4 * d4 + d5 * d5;
+    if s0 >= limit {
+        return None;
     }
-    sum
+    let d6 = a[6] - b[6];
+    let d7 = a[7] - b[7];
+    let d8 = a[8] - b[8];
+    let d9 = a[9] - b[9];
+    let d10 = a[10] - b[10];
+    let d11 = a[11] - b[11];
+    let s = s0 + d6 * d6 + d7 * d7 + d8 * d8 + d9 * d9 + d10 * d10 + d11 * d11;
+    (s < limit).then_some(s)
 }
 
-/// Encode a 160x160 image into DreamPilot's 8,448-byte 2x2 RGB565 VQ format:
+/// Encode a 256x256 image into DreamPilot's 18,432-byte 2x2 RGB565 VQ format:
 /// - 256 codebook entries of 4 row-major RGB565 u16 LE pixels (2,048 bytes)
-/// - 80x80 row-major byte indices (6,400 bytes)
-pub(super) fn encode_vq_160(src: &RgbaImage) -> Vec<u8> {
+/// - 128x128 row-major byte indices (16,384 bytes)
+///
+/// Images with <= 256 distinct 2x2 RGB565 blocks (such as openMenu BOX.DAT VQ PVRs)
+/// take an exact lossless fast path with zero re-quantization loss.
+pub(super) fn encode_vq_256(src: &RgbaImage) -> Vec<u8> {
     let img = if src.dimensions() == (COVER_SIZE, COVER_SIZE) {
         src.clone()
     } else {
-        prepare_cover_160(src)
+        prepare_cover_256(src)
     };
     let bw = (COVER_SIZE / 2) as usize;
     let bh = (COVER_SIZE / 2) as usize;
-    let mut blocks = Vec::with_capacity(bw * bh);
+    let nblocks = bw * bh;
+
+    // Fast lossless check: if the image has <= 256 distinct 2x2 RGB565 blocks
+    // (always true for decoded VQ BOX.DAT covers), emit them verbatim.
+    let mut unique_map: HashMap<[u16; 4], u8> = HashMap::with_capacity(257);
+    let mut unique_cb: Vec<[u16; 4]> = Vec::with_capacity(256);
+    let mut direct_indices: Vec<u8> = Vec::with_capacity(nblocks);
+    let mut lossless = true;
+    'scan: for by in 0..bh {
+        for bx in 0..bw {
+            let x = (bx * 2) as u32;
+            let y = (by * 2) as u32;
+            let p00 = img.get_pixel(x, y).0;
+            let p10 = img.get_pixel(x + 1, y).0;
+            let p01 = img.get_pixel(x, y + 1).0;
+            let p11 = img.get_pixel(x + 1, y + 1).0;
+            let key = [
+                rgb_to_565(p00[0], p00[1], p00[2]),
+                rgb_to_565(p10[0], p10[1], p10[2]),
+                rgb_to_565(p01[0], p01[1], p01[2]),
+                rgb_to_565(p11[0], p11[1], p11[2]),
+            ];
+            let idx = if let Some(&existing) = unique_map.get(&key) {
+                existing
+            } else if unique_cb.len() < 256 {
+                let id = unique_cb.len() as u8;
+                unique_cb.push(key);
+                unique_map.insert(key, id);
+                id
+            } else {
+                lossless = false;
+                break 'scan;
+            };
+            direct_indices.push(idx);
+        }
+    }
+    if lossless {
+        let mut out = Vec::with_capacity(COVER_VQ_BYTES);
+        let pad = unique_cb.first().copied().unwrap_or([0; 4]);
+        for i in 0..256 {
+            let entry = unique_cb.get(i).copied().unwrap_or(pad);
+            for &word in &entry {
+                out.extend_from_slice(&word.to_le_bytes());
+            }
+        }
+        out.extend_from_slice(&direct_indices);
+        debug_assert_eq!(out.len(), COVER_VQ_BYTES);
+        return out;
+    }
+
+    // Perceptually-weighted 12D block vectors for binary-splitting LBG quantization.
+    let mut blocks = Vec::with_capacity(nblocks);
     for by in 0..bh {
         for bx in 0..bw {
             let x = (bx * 2) as u32;
@@ -442,18 +519,18 @@ pub(super) fn encode_vq_160(src: &RgbaImage) -> Vec<u8> {
             let p01 = img.get_pixel(x, y + 1).0;
             let p11 = img.get_pixel(x + 1, y + 1).0;
             blocks.push([
-                p00[0] as f32,
-                p00[1] as f32,
-                p00[2] as f32,
-                p10[0] as f32,
-                p10[1] as f32,
-                p10[2] as f32,
-                p01[0] as f32,
-                p01[1] as f32,
-                p01[2] as f32,
-                p11[0] as f32,
-                p11[1] as f32,
-                p11[2] as f32,
+                p00[0] as f32 * WR,
+                p00[1] as f32 * WG,
+                p00[2] as f32 * WB,
+                p10[0] as f32 * WR,
+                p10[1] as f32 * WG,
+                p10[2] as f32 * WB,
+                p01[0] as f32 * WR,
+                p01[1] as f32 * WG,
+                p01[2] as f32 * WB,
+                p11[0] as f32 * WR,
+                p11[1] as f32 * WG,
+                p11[2] as f32 * WB,
             ]);
         }
     }
@@ -471,6 +548,7 @@ pub(super) fn encode_vq_160(src: &RgbaImage) -> Vec<u8> {
 
     let mut centroids: Vec<[f32; 12]> = vec![mean];
     let mut assign = vec![0usize; blocks.len()];
+    let mut errs = vec![0.0f32; blocks.len()];
 
     // Binary-splitting LBG up to 256 codebook entries.
     for _round in 0..8 {
@@ -497,21 +575,26 @@ pub(super) fn encode_vq_160(src: &RgbaImage) -> Vec<u8> {
                     best_dim = d;
                 }
             }
+            let max_val = match best_dim % 3 {
+                0 => 255.0 * WR,
+                1 => 255.0 * WG,
+                _ => 255.0 * WB,
+            };
             let step = if counts[c] > 1 {
-                (best_var / counts[c] as f32).sqrt().clamp(1.0, 24.0) * 0.5
+                (best_var / counts[c] as f32).sqrt().clamp(1.0, 40.0) * 0.5
             } else {
                 2.0
             };
             let mut left = cen;
             let mut right = cen;
-            left[best_dim] = (left[best_dim] - step).clamp(0.0, 255.0);
-            right[best_dim] = (right[best_dim] + step).clamp(0.0, 255.0);
+            left[best_dim] = (left[best_dim] - step).clamp(0.0, max_val);
+            right[best_dim] = (right[best_dim] + step).clamp(0.0, max_val);
             next_centroids.push(left);
             next_centroids.push(right);
         }
         centroids = next_centroids;
 
-        let passes = if centroids.len() == 256 { 3 } else { 2 };
+        let passes = if centroids.len() == 256 { 5 } else { 2 };
         for _ in 0..passes {
             let k = centroids.len();
             let mut sums = vec![[0.0f32; 12]; k];
@@ -520,13 +603,13 @@ pub(super) fn encode_vq_160(src: &RgbaImage) -> Vec<u8> {
                 let mut best_c = 0;
                 let mut best_d = f32::INFINITY;
                 for (c, cen) in centroids.iter().enumerate() {
-                    let dist = vec12_dist2(b, cen);
-                    if dist < best_d {
+                    if let Some(dist) = vec12_dist2_lt(b, cen, best_d) {
                         best_d = dist;
                         best_c = c;
                     }
                 }
                 assign[idx] = best_c;
+                errs[idx] = best_d;
                 cnts[best_c] += 1;
                 for d in 0..12 {
                     sums[best_c][d] += b[d];
@@ -537,6 +620,16 @@ pub(super) fn encode_vq_160(src: &RgbaImage) -> Vec<u8> {
                     let inv = 1.0 / cnts[c] as f32;
                     for d in 0..12 {
                         centroids[c][d] = sums[c][d] * inv;
+                    }
+                } else {
+                    // Re-seed empty cluster at the worst-quantized block so no entry is wasted.
+                    if let Some((worst_idx, _)) = errs
+                        .iter()
+                        .enumerate()
+                        .max_by(|a, b| a.1.total_cmp(b.1))
+                    {
+                        centroids[c] = blocks[worst_idx];
+                        errs[worst_idx] = 0.0;
                     }
                 }
             }
@@ -549,15 +642,15 @@ pub(super) fn encode_vq_160(src: &RgbaImage) -> Vec<u8> {
     for c in 0..256 {
         let cen = centroids.get(c).copied().unwrap_or(mean);
         for p in 0..4 {
-            let r = cen[p * 3].round().clamp(0.0, 255.0) as u8;
-            let g = cen[p * 3 + 1].round().clamp(0.0, 255.0) as u8;
-            let b = cen[p * 3 + 2].round().clamp(0.0, 255.0) as u8;
+            let r = (cen[p * 3] / WR).round().clamp(0.0, 255.0) as u8;
+            let g = (cen[p * 3 + 1] / WG).round().clamp(0.0, 255.0) as u8;
+            let b = (cen[p * 3 + 2] / WB).round().clamp(0.0, 255.0) as u8;
             let word = rgb_to_565(r, g, b);
             codebook_565[c][p] = word;
             let q = rgb565_to_rgb(word);
-            codebook_f32[c][p * 3] = q[0] as f32;
-            codebook_f32[c][p * 3 + 1] = q[1] as f32;
-            codebook_f32[c][p * 3 + 2] = q[2] as f32;
+            codebook_f32[c][p * 3] = q[0] as f32 * WR;
+            codebook_f32[c][p * 3 + 1] = q[1] as f32 * WG;
+            codebook_f32[c][p * 3 + 2] = q[2] as f32 * WB;
         }
     }
 
@@ -571,8 +664,7 @@ pub(super) fn encode_vq_160(src: &RgbaImage) -> Vec<u8> {
         let mut best_c = 0u8;
         let mut best_d = f32::INFINITY;
         for (c, cen) in codebook_f32.iter().enumerate() {
-            let dist = vec12_dist2(b, cen);
-            if dist < best_d {
+            if let Some(dist) = vec12_dist2_lt(b, cen, best_d) {
                 best_d = dist;
                 best_c = c as u8;
             }
@@ -583,10 +675,49 @@ pub(super) fn encode_vq_160(src: &RgbaImage) -> Vec<u8> {
     out
 }
 
-pub(super) fn decode_vq_160(bytes: &[u8]) -> Option<PixelImage> {
-    if bytes.len() != COVER_VQ_BYTES {
-        return None;
+/// Encode multiple covers in parallel across CPU cores and pack into `ARTWORK.BIN`.
+pub(super) fn encode_artwork_bin_parallel(items: &[(u32, &RgbaImage)]) -> Vec<u8> {
+    if items.len() <= 2 {
+        let encoded: Vec<(u32, Vec<u8>)> = items
+            .iter()
+            .map(|&(idx, img)| (idx, encode_vq_256(img)))
+            .collect();
+        return build_artwork_bin(&encoded);
     }
+    let threads = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4)
+        .min(items.len());
+    let chunk_size = items.len().div_ceil(threads);
+    let mut encoded: Vec<(u32, Vec<u8>)> = Vec::with_capacity(items.len());
+    std::thread::scope(|s| {
+        let mut handles = Vec::with_capacity(threads);
+        for chunk in items.chunks(chunk_size) {
+            handles.push(s.spawn(move || {
+                chunk
+                    .iter()
+                    .map(|&(idx, img)| (idx, encode_vq_256(img)))
+                    .collect::<Vec<_>>()
+            }));
+        }
+        for h in handles {
+            if let Ok(part) = h.join() {
+                encoded.extend(part);
+            }
+        }
+    });
+    build_artwork_bin(&encoded)
+}
+
+/// Decode a DreamPilot VQ cover (supports both 256x256 DPART002 and legacy 160x160 DPART001).
+pub(super) fn decode_vq_cover(bytes: &[u8]) -> Option<PixelImage> {
+    let dim = if bytes.len() == COVER_VQ_BYTES {
+        COVER_SIZE
+    } else if bytes.len() == LEGACY_COVER_VQ_BYTES {
+        LEGACY_COVER_SIZE
+    } else {
+        return None;
+    };
     let mut codebook = [[[0u8; 4]; 4]; 256];
     for (i, entry) in codebook.iter_mut().enumerate() {
         for (p, px) in entry.iter_mut().enumerate() {
@@ -597,9 +728,9 @@ pub(super) fn decode_vq_160(bytes: &[u8]) -> Option<PixelImage> {
         }
     }
     let indices = &bytes[COVER_VQ_CODEBOOK_BYTES..];
-    let bw = (COVER_SIZE / 2) as usize;
-    let bh = (COVER_SIZE / 2) as usize;
-    let w = COVER_SIZE as usize;
+    let bw = (dim / 2) as usize;
+    let bh = (dim / 2) as usize;
+    let w = dim as usize;
     let mut rgba = vec![0u8; w * w * 4];
     for by in 0..bh {
         for bx in 0..bw {
@@ -617,8 +748,8 @@ pub(super) fn decode_vq_160(bytes: &[u8]) -> Option<PixelImage> {
         }
     }
     Some(PixelImage {
-        width: COVER_SIZE,
-        height: COVER_SIZE,
+        width: dim,
+        height: dim,
         rgba,
     })
 }
@@ -738,15 +869,16 @@ mod tests {
     }
 
     #[test]
-    fn encodes_and_decodes_160x160_vq_and_builds_artwork_bin() {
+    fn encodes_and_decodes_256x256_vq_and_builds_artwork_bin() {
+        // Test lossless fast-path (4 quadrant colors -> <= 256 unique 2x2 blocks)
         let mut img = RgbaImage::new(COVER_SIZE, COVER_SIZE);
         for y in 0..COVER_SIZE {
             for x in 0..COVER_SIZE {
-                let color = if x < 80 && y < 80 {
+                let color = if x < 128 && y < 128 {
                     [240, 40, 40, 255]
-                } else if x >= 80 && y < 80 {
+                } else if x >= 128 && y < 128 {
                     [40, 220, 40, 255]
-                } else if x < 80 && y >= 80 {
+                } else if x < 128 && y >= 128 {
                     [40, 80, 240, 255]
                 } else {
                     [235, 220, 50, 255]
@@ -754,18 +886,35 @@ mod tests {
                 img.put_pixel(x, y, Rgba(color));
             }
         }
-        let encoded = encode_vq_160(&img);
+        let encoded = encode_vq_256(&img);
         assert_eq!(encoded.len(), COVER_VQ_BYTES);
-        let decoded = decode_vq_160(&encoded).unwrap();
+        let decoded = decode_vq_cover(&encoded).unwrap();
         assert_eq!((decoded.width, decoded.height), (COVER_SIZE, COVER_SIZE));
         let px = |x: u32, y: u32| -> [u8; 4] {
             let off = ((y * COVER_SIZE + x) * 4) as usize;
             decoded.rgba[off..off + 4].try_into().unwrap()
         };
         assert!(px(10, 10)[0] > 200 && px(10, 10)[1] < 80);
-        assert!(px(120, 10)[1] > 180 && px(120, 10)[0] < 80);
-        assert!(px(10, 120)[2] > 200 && px(10, 120)[0] < 80);
-        assert!(px(120, 120)[0] > 200 && px(120, 120)[1] > 180);
+        assert!(px(200, 10)[1] > 180 && px(200, 10)[0] < 80);
+        assert!(px(10, 200)[2] > 200 && px(10, 200)[0] < 80);
+        assert!(px(200, 200)[0] > 200 && px(200, 200)[1] > 180);
+
+        // Test general LBG VQ path (> 256 unique 2x2 blocks via smooth gradient)
+        let mut grad = RgbaImage::new(COVER_SIZE, COVER_SIZE);
+        for y in 0..COVER_SIZE {
+            for x in 0..COVER_SIZE {
+                grad.put_pixel(x, y, Rgba([x as u8, y as u8, ((x + y) / 2) as u8, 255]));
+            }
+        }
+        let grad_vq = encode_vq_256(&grad);
+        assert_eq!(grad_vq.len(), COVER_VQ_BYTES);
+        let grad_dec = decode_vq_cover(&grad_vq).unwrap();
+        assert_eq!((grad_dec.width, grad_dec.height), (COVER_SIZE, COVER_SIZE));
+
+        // Legacy 160x160 DPART001 payload still decodes cleanly
+        let legacy = vec![0u8; LEGACY_COVER_VQ_BYTES];
+        let leg_dec = decode_vq_cover(&legacy).unwrap();
+        assert_eq!((leg_dec.width, leg_dec.height), (LEGACY_COVER_SIZE, LEGACY_COVER_SIZE));
 
         let bin = build_artwork_bin(&[(4, encoded.clone()), (1, encoded)]);
         assert_eq!(&bin[..8], ARTWORK_MAGIC);

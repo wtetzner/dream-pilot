@@ -64,6 +64,7 @@ static const char *catalog_error = "GDEMU not detected.";
 static mutex_t artwork_lock = MUTEX_INITIALIZER;
 static uint32_t artwork_fad;
 static uint32_t artwork_size;
+static size_t artwork_entry_bytes;
 static struct artwork_index_entry *artwork_index;
 static size_t artwork_count;
 static struct cover_cache_slot cover_cache[COVER_CACHE_SLOTS];
@@ -920,6 +921,7 @@ static void clear_artwork(void) {
     artwork_count = 0;
     artwork_fad = 0;
     artwork_size = 0;
+    artwork_entry_bytes = 0;
     memset(cover_cache, 0, sizeof(cover_cache));
     cover_cache_clock = 0;
     mutex_unlock(&artwork_lock);
@@ -933,11 +935,16 @@ static void load_artwork_index(uint32_t session) {
     uint8_t first[SECTOR_SIZE] __attribute__((aligned(32)));
     if(gdemu_read_sectors(first, fad, 1) != ERR_OK)
         return;
-    if(memcmp(first, "DPART001", 8) != 0)
+    size_t expected_entry_bytes = 0;
+    if(memcmp(first, "DPART002", 8) == 0)
+        expected_entry_bytes = GDEMU_COVER_VQ_BYTES;
+    else if(memcmp(first, "DPART001", 8) == 0)
+        expected_entry_bytes = GDEMU_COVER_V1_VQ_BYTES;
+    else
         return;
     uint32_t count = read_le32(first + 8);
     uint32_t entry_size = read_le32(first + 12);
-    if(entry_size != GDEMU_COVER_VQ_BYTES || count == 0 || count > MAX_ARTWORK_ENTRIES)
+    if(entry_size != expected_entry_bytes || count == 0 || count > MAX_ARTWORK_ENTRIES)
         return;
     size_t table_bytes = 16u + (size_t)count * 8u;
     if(table_bytes > size)
@@ -974,7 +981,7 @@ static void load_artwork_index(uint32_t session) {
         uint32_t data_off = read_le32(raw + 20u + (size_t)i * 8u);
         if(game_idx >= catalog.game_count ||
            data_off < table_bytes ||
-           data_off > size - GDEMU_COVER_VQ_BYTES)
+           data_off > size - expected_entry_bytes)
             continue;
         if(valid > 0 && entries[valid - 1].game_index >= game_idx)
             continue;
@@ -992,42 +999,55 @@ static void load_artwork_index(uint32_t session) {
     mutex_lock(&artwork_lock);
     artwork_fad = fad;
     artwork_size = size;
+    artwork_entry_bytes = expected_entry_bytes;
     artwork_index = entries;
     artwork_count = valid;
     mutex_unlock(&artwork_lock);
 }
 
-bool gdemu_cached_cover_vq(size_t game_index, uint8_t out[GDEMU_COVER_VQ_BYTES]) {
-    if(!out || !available || game_index >= catalog.game_count)
-        return false;
+size_t gdemu_cover_vq_bytes(void) {
     mutex_lock(&artwork_lock);
+    size_t bytes = artwork_entry_bytes;
+    mutex_unlock(&artwork_lock);
+    return bytes;
+}
+
+size_t gdemu_cached_cover_vq(size_t game_index, uint8_t out[GDEMU_COVER_VQ_BYTES]) {
+    if(!out || !available || game_index >= catalog.game_count)
+        return 0;
+    mutex_lock(&artwork_lock);
+    size_t entry_bytes = artwork_entry_bytes;
+    if(!entry_bytes || entry_bytes > GDEMU_COVER_VQ_BYTES) {
+        mutex_unlock(&artwork_lock);
+        return 0;
+    }
     for(size_t i = 0; i < COVER_CACHE_SLOTS; ++i) {
         if(cover_cache[i].valid && cover_cache[i].game_index == game_index) {
             cover_cache[i].stamp = ++cover_cache_clock;
-            memcpy(out, cover_cache[i].data, GDEMU_COVER_VQ_BYTES);
+            memcpy(out, cover_cache[i].data, entry_bytes);
             mutex_unlock(&artwork_lock);
-            return true;
+            return entry_bytes;
         }
     }
     mutex_unlock(&artwork_lock);
-    return false;
+    return 0;
 }
 
-bool gdemu_read_cover_vq(size_t game_index, uint8_t out[GDEMU_COVER_VQ_BYTES]) {
+size_t gdemu_read_cover_vq(size_t game_index, uint8_t out[GDEMU_COVER_VQ_BYTES]) {
     if(!out || !available || game_index >= catalog.game_count)
-        return false;
+        return 0;
     mutex_lock(&artwork_lock);
-    if(!artwork_index || !artwork_count) {
+    size_t entry_bytes = artwork_entry_bytes;
+    if(!artwork_index || !artwork_count || !entry_bytes || entry_bytes > GDEMU_COVER_VQ_BYTES) {
         mutex_unlock(&artwork_lock);
-        return false;
+        return 0;
     }
-    /* Check 8-entry LRU cache first. */
     for(size_t i = 0; i < COVER_CACHE_SLOTS; ++i) {
         if(cover_cache[i].valid && cover_cache[i].game_index == game_index) {
             cover_cache[i].stamp = ++cover_cache_clock;
-            memcpy(out, cover_cache[i].data, GDEMU_COVER_VQ_BYTES);
+            memcpy(out, cover_cache[i].data, entry_bytes);
             mutex_unlock(&artwork_lock);
-            return true;
+            return entry_bytes;
         }
     }
     /* Binary search sorted artwork index. */
@@ -1046,24 +1066,24 @@ bool gdemu_read_cover_vq(size_t game_index, uint8_t out[GDEMU_COVER_VQ_BYTES]) {
         else
             hi = mid;
     }
-    if(!found || offset > artwork_size - GDEMU_COVER_VQ_BYTES) {
+    if(!found || offset > artwork_size - entry_bytes) {
         mutex_unlock(&artwork_lock);
-        return false;
+        return 0;
     }
 
     uint32_t start_sec = offset / SECTOR_SIZE;
     size_t intra = offset % SECTOR_SIZE;
-    uint32_t end_sec = (offset + GDEMU_COVER_VQ_BYTES - 1u) / SECTOR_SIZE;
+    uint32_t end_sec = (offset + (uint32_t)entry_bytes - 1u) / SECTOR_SIZE;
     size_t sec_count = (size_t)(end_sec - start_sec + 1u);
-    if(sec_count > 6) {
+    if(sec_count > 10) {
         mutex_unlock(&artwork_lock);
-        return false;
+        return 0;
     }
 
-    static uint8_t sector_buf[6 * SECTOR_SIZE] __attribute__((aligned(32)));
+    static uint8_t sector_buf[10 * SECTOR_SIZE] __attribute__((aligned(32)));
     if(gdemu_read_sectors(sector_buf, artwork_fad + start_sec, sec_count) != ERR_OK) {
         mutex_unlock(&artwork_lock);
-        return false;
+        return 0;
     }
 
     size_t victim = 0;
@@ -1078,10 +1098,10 @@ bool gdemu_read_cover_vq(size_t game_index, uint8_t out[GDEMU_COVER_VQ_BYTES]) {
     cover_cache[victim].valid = true;
     cover_cache[victim].game_index = game_index;
     cover_cache[victim].stamp = ++cover_cache_clock;
-    memcpy(cover_cache[victim].data, sector_buf + intra, GDEMU_COVER_VQ_BYTES);
-    memcpy(out, cover_cache[victim].data, GDEMU_COVER_VQ_BYTES);
+    memcpy(cover_cache[victim].data, sector_buf + intra, entry_bytes);
+    memcpy(out, cover_cache[victim].data, entry_bytes);
     mutex_unlock(&artwork_lock);
-    return true;
+    return entry_bytes;
 }
 
 enum catalog_format { CATALOG_TOML, CATALOG_OPENMENU, CATALOG_GDMENU };

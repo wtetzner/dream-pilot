@@ -348,10 +348,18 @@ pub(super) enum GamesLayout {
     List = 0,
     Grid = 1,
     Compact = 2,
+    Carousel = 3,
+    Large = 4,
 }
 
 impl GamesLayout {
-    pub(super) const ALL: [Self; 3] = [Self::List, Self::Grid, Self::Compact];
+    pub(super) const ALL: [Self; 5] = [
+        Self::List,
+        Self::Grid,
+        Self::Compact,
+        Self::Carousel,
+        Self::Large,
+    ];
 
     pub(super) fn from_index(value: u8) -> Option<Self> {
         Self::ALL.get(value as usize).copied()
@@ -362,6 +370,8 @@ impl GamesLayout {
             Self::List => "List",
             Self::Grid => "Cover Grid",
             Self::Compact => "Compact",
+            Self::Carousel => "Carousel",
+            Self::Large => "Large Covers",
         }
     }
 
@@ -370,8 +380,10 @@ impl GamesLayout {
             "list" => Ok(Self::List),
             "grid" | "cover-grid" | "cover_grid" | "covers" => Ok(Self::Grid),
             "compact" | "table" => Ok(Self::Compact),
+            "carousel" | "hero" => Ok(Self::Carousel),
+            "large" | "large-covers" | "large_covers" | "wide" => Ok(Self::Large),
             _ => Err(format!(
-                "unknown games view {value:?} (expected list, grid, or compact)"
+                "unknown games view {value:?} (expected list, grid, compact, carousel, or large)"
             )),
         }
     }
@@ -833,6 +845,8 @@ mod tests {
         assert_eq!(GamesLayout::parse("list").unwrap(), GamesLayout::List);
         assert_eq!(GamesLayout::parse("grid").unwrap(), GamesLayout::Grid);
         assert_eq!(GamesLayout::parse("compact").unwrap(), GamesLayout::Compact);
+        assert_eq!(GamesLayout::parse("carousel").unwrap(), GamesLayout::Carousel);
+        assert_eq!(GamesLayout::parse("large").unwrap(), GamesLayout::Large);
         assert!(GamesLayout::parse("bogus").is_err());
 
         let vga_req = system_request(9, &[1]);

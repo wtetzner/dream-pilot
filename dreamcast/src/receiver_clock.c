@@ -134,14 +134,14 @@ void receiver_clock_init(void) {
     memset(&clock_state, 0, sizeof(clock_state));
     struct receiver_preferences preferences = {
         .zone = 0, .checkpoint = true, .ntp_enabled = true,
-        .force_vga = false, .games_layout = RECEIVER_GAMES_LAYOUT_LIST,
+        .force_vga = true, .games_layout = RECEIVER_GAMES_LAYOUT_LIST,
     };
     clock_state.preferences_saved = receiver_settings_load(&preferences) == RECEIVER_SETTINGS_OK &&
                                     receiver_zone_name(preferences.zone) != NULL;
     clock_state.preferences = clock_state.preferences_saved ? preferences :
         (struct receiver_preferences){
             .zone = 0, .checkpoint = true, .ntp_enabled = true,
-            .force_vga = false, .games_layout = RECEIVER_GAMES_LAYOUT_LIST,
+            .force_vga = true, .games_layout = RECEIVER_GAMES_LAYOUT_LIST,
         };
     clock_state.saved_preferences = clock_state.preferences;
     clock_state.checkpoint_status = RECEIVER_SETTINGS_MISSING;

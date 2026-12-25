@@ -9,11 +9,14 @@
 #include <stdint.h>
 
 enum {
-    RECEIVER_UI_GAME_ROWS = 7,
+    RECEIVER_UI_GAME_ROWS = 9,
     RECEIVER_UI_GRID_COLS = 4,
     RECEIVER_UI_GRID_ROWS = 2,
     RECEIVER_UI_GRID_VISIBLE = RECEIVER_UI_GRID_COLS * RECEIVER_UI_GRID_ROWS,
-    RECEIVER_UI_COMPACT_ROWS = 10,
+    RECEIVER_UI_LARGE_COLS = 2,
+    RECEIVER_UI_LARGE_VISIBLE = 2,
+    RECEIVER_UI_CAROUSEL_PAGE = 5,
+    RECEIVER_UI_COMPACT_ROWS = 12,
     RECEIVER_UI_JUMP_MAX = 64,
     RECEIVER_UI_DISC_ROWS = 6,
     RECEIVER_UI_FILTER_ROWS = 8,
@@ -270,7 +273,7 @@ struct receiver_ui_snapshot {
     enum receiver_settings_status system_settings_status;
     bool has_game_cover;
     uint16_t game_cover_index;
-    uint8_t game_cover_vq[GDEMU_COVER_VQ_BYTES];
+    uint16_t game_cover_bytes;
     uint8_t grid_cover_mask;
     uint16_t grid_cover_indices[RECEIVER_UI_GRID_VISIBLE];
     char status[128];
