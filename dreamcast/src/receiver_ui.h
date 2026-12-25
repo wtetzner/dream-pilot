@@ -10,6 +10,12 @@
 
 enum {
     RECEIVER_UI_GAME_ROWS = 7,
+    RECEIVER_UI_GRID_COLS = 4,
+    RECEIVER_UI_GRID_ROWS = 2,
+    RECEIVER_UI_GRID_VISIBLE = RECEIVER_UI_GRID_COLS * RECEIVER_UI_GRID_ROWS,
+    RECEIVER_UI_COMPACT_ROWS = 10,
+    RECEIVER_UI_JUMP_MAX = 64,
+    RECEIVER_UI_DISC_ROWS = 6,
     RECEIVER_UI_FILTER_ROWS = 8,
     RECEIVER_UI_ZONE_ROWS = 8,
     RECEIVER_UI_ZONE_FIXED = 1,
@@ -18,7 +24,14 @@ enum {
     RECEIVER_UI_SPINNER_STEPS = 34,
     UI_FILTER_ALL = 0,
     UI_FILTER_FAVORITES = 1,
-    UI_FILTER_COLLECTION = 2,
+    UI_FILTER_NON_VGA = 2,
+    UI_FILTER_VGA = 3,
+    UI_FILTER_MULTIDISC = 4,
+    UI_FILTER_WINCE = 5,
+    UI_FILTER_REGION_U = 6,
+    UI_FILTER_REGION_J = 7,
+    UI_FILTER_REGION_E = 8,
+    UI_FILTER_COLLECTION = 9,
 };
 
 enum receiver_ui_button {
@@ -46,6 +59,26 @@ enum receiver_ui_games_view {
     UI_GAMES_LIST,
     UI_GAMES_COLLECTIONS,
     UI_GAMES_COLLECTION,
+    UI_GAMES_DISC_PICKER,
+    UI_GAMES_OPTIONS,
+};
+
+enum receiver_ui_game_sort {
+    UI_SORT_SLOT = 0,
+    UI_SORT_TITLE_ASC = 1,
+    UI_SORT_TITLE_DESC = 2,
+    UI_SORT_DATE_ASC = 3,
+    UI_SORT_DATE_DESC = 4,
+    UI_SORT_REGION = 5,
+    UI_SORT_NON_VGA = 6,
+    UI_SORT_VGA = 7,
+    UI_SORT_COUNT = 8,
+};
+
+struct receiver_ui_jump_group {
+    char label[12];
+    size_t first;
+    size_t count;
 };
 
 enum receiver_ui_vmu_view {
@@ -81,8 +114,10 @@ enum receiver_ui_system_item {
     UI_SYSTEM_LANGUAGE_ITEM = 6,
     UI_SYSTEM_AUDIO = 7,
     UI_SYSTEM_AUTOSTART = 8,
-    UI_SYSTEM_EXIT_BIOS = 9,
-    UI_SYSTEM_ITEM_COUNT = 10,
+    UI_SYSTEM_FORCE_VGA = 9,
+    UI_SYSTEM_GAMES_VIEW = 10,
+    UI_SYSTEM_EXIT_BIOS = 11,
+    UI_SYSTEM_ITEM_COUNT = 12,
 };
 
 enum receiver_ui_key {
@@ -122,6 +157,8 @@ enum receiver_ui_action {
     UI_ACTION_SYSTEM_AUTOSTART,
     UI_ACTION_CONSOLE_NAME,
     UI_ACTION_HOSTNAME,
+    UI_ACTION_FORCE_VGA,
+    UI_ACTION_GAMES_LAYOUT,
     UI_ACTION_EXIT_BIOS,
 };
 
@@ -139,6 +176,7 @@ struct receiver_ui_event {
     size_t file_index;
     enum target_operation operation;
     bool replace;
+    uint8_t vga_override;
     struct target_appearance appearance;
     bool clear_icondata;
     struct receiver_clock_time clock_time;
@@ -150,7 +188,13 @@ struct receiver_ui {
     bool has_games;
     size_t selected, scroll;
     size_t filter, filter_selected, filter_scroll;
-    enum receiver_ui_games_view games_view;
+    uint8_t games_layout;
+    uint8_t game_sort;
+    enum receiver_ui_games_view games_view, games_disc_parent, games_options_parent;
+    unsigned games_options_row;
+    size_t jump_selected;
+    uint8_t launch_vga_override;
+    size_t disc_selected, disc_scroll;
     size_t visible_count;
     uint16_t visible[GDEMU_MAX_SLOT - 1u];
     unsigned vmu_selected, vmu_destination, vmu_format_generation, vmu_customize_generation;
@@ -217,14 +261,28 @@ struct receiver_ui_snapshot {
     bool ntp_enabled, ntp_saved;
     bool checkpoint, checkpoint_saved;
     enum receiver_settings_status checkpoint_status;
+    bool vga_cable;
+    bool force_vga, force_vga_saved;
+    uint8_t default_games_layout;
+    bool default_games_layout_saved;
     bool system_settings_available;
     struct receiver_system_settings system_settings;
     enum receiver_settings_status system_settings_status;
+    bool has_game_cover;
+    uint16_t game_cover_index;
+    uint8_t game_cover_vq[GDEMU_COVER_VQ_BYTES];
+    uint8_t grid_cover_mask;
+    uint16_t grid_cover_indices[RECEIVER_UI_GRID_VISIBLE];
     char status[128];
 };
 
+bool receiver_ui_selected_game(const struct receiver_ui *ui, size_t *game_index);
+size_t receiver_ui_visible_grid_games(const struct receiver_ui *ui,
+                                      uint16_t out[RECEIVER_UI_GRID_VISIBLE]);
+
 void receiver_ui_init(struct receiver_ui *ui, bool has_games, bool native_catalog,
                       bool waiting_to_dial);
+void receiver_ui_set_games_layout(struct receiver_ui *ui, uint8_t layout);
 struct receiver_ui_event receiver_ui_update(struct receiver_ui *ui, unsigned buttons,
     uint64_t now_ms, bool waiting_to_dial, bool busy, bool launching,
     const struct receiver_ui_snapshot *snapshot);
@@ -241,6 +299,13 @@ void receiver_ui_vmu_complete(struct receiver_ui *ui, enum receiver_ui_action ac
     bool success, const struct target_catalog *catalog,
     const struct target_file_details *details, const char *message);
 const char *receiver_ui_filter_name(size_t filter);
+size_t receiver_ui_filter_count(void);
+size_t receiver_ui_filter_game_count(size_t filter);
+const char *receiver_ui_sort_name(unsigned sort);
+const char *receiver_ui_layout_name(unsigned layout);
+size_t receiver_ui_jump_groups(const struct receiver_ui *ui,
+                               struct receiver_ui_jump_group *out,
+                               size_t max_groups);
 const char *receiver_ui_language_name(unsigned language);
 const char *receiver_ui_vmu_icon_name(unsigned shape);
 size_t receiver_ui_vmu_preset_count(void);

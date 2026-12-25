@@ -134,12 +134,14 @@ void receiver_clock_init(void) {
     memset(&clock_state, 0, sizeof(clock_state));
     struct receiver_preferences preferences = {
         .zone = 0, .checkpoint = true, .ntp_enabled = true,
+        .force_vga = false, .games_layout = RECEIVER_GAMES_LAYOUT_LIST,
     };
     clock_state.preferences_saved = receiver_settings_load(&preferences) == RECEIVER_SETTINGS_OK &&
                                     receiver_zone_name(preferences.zone) != NULL;
     clock_state.preferences = clock_state.preferences_saved ? preferences :
         (struct receiver_preferences){
             .zone = 0, .checkpoint = true, .ntp_enabled = true,
+            .force_vga = false, .games_layout = RECEIVER_GAMES_LAYOUT_LIST,
         };
     clock_state.saved_preferences = clock_state.preferences;
     clock_state.checkpoint_status = RECEIVER_SETTINGS_MISSING;
@@ -205,7 +207,9 @@ static enum receiver_settings_status save_preferences(void) {
     if(clock_state.preferences_saved &&
        clock_state.saved_preferences.zone == clock_state.preferences.zone &&
        clock_state.saved_preferences.checkpoint == clock_state.preferences.checkpoint &&
-       clock_state.saved_preferences.ntp_enabled == clock_state.preferences.ntp_enabled)
+       clock_state.saved_preferences.ntp_enabled == clock_state.preferences.ntp_enabled &&
+       clock_state.saved_preferences.force_vga == clock_state.preferences.force_vga &&
+       clock_state.saved_preferences.games_layout == clock_state.preferences.games_layout)
         return RECEIVER_SETTINGS_OK;
 
     enum receiver_settings_status status = receiver_settings_save(&clock_state.preferences);
@@ -319,6 +323,38 @@ bool receiver_clock_checkpoint_enabled(void) {
     return enabled;
 }
 
+enum receiver_settings_status receiver_clock_set_force_vga(bool enabled) {
+    mutex_lock(&clock_lock);
+    clock_state.preferences.force_vga = enabled;
+    enum receiver_settings_status status = save_preferences();
+    mutex_unlock(&clock_lock);
+    return status;
+}
+
+bool receiver_clock_force_vga_enabled(void) {
+    mutex_lock(&clock_lock);
+    bool enabled = clock_state.preferences.force_vga;
+    mutex_unlock(&clock_lock);
+    return enabled;
+}
+
+enum receiver_settings_status receiver_clock_set_games_layout(uint8_t layout) {
+    if(layout >= RECEIVER_GAMES_LAYOUT_COUNT)
+        return RECEIVER_SETTINGS_INVALID;
+    mutex_lock(&clock_lock);
+    clock_state.preferences.games_layout = layout;
+    enum receiver_settings_status status = save_preferences();
+    mutex_unlock(&clock_lock);
+    return status;
+}
+
+uint8_t receiver_clock_games_layout(void) {
+    mutex_lock(&clock_lock);
+    uint8_t layout = clock_state.preferences.games_layout;
+    mutex_unlock(&clock_lock);
+    return layout;
+}
+
 void receiver_clock_read(struct receiver_clock_snapshot *out) {
     memset(out, 0, sizeof(*out));
     mutex_lock(&clock_lock);
@@ -331,6 +367,12 @@ void receiver_clock_read(struct receiver_clock_snapshot *out) {
     out->checkpoint = clock_state.preferences.checkpoint;
     out->checkpoint_saved = clock_state.preferences_saved &&
         clock_state.saved_preferences.checkpoint == clock_state.preferences.checkpoint;
+    out->force_vga = clock_state.preferences.force_vga;
+    out->force_vga_saved = clock_state.preferences_saved &&
+        clock_state.saved_preferences.force_vga == clock_state.preferences.force_vga;
+    out->games_layout = clock_state.preferences.games_layout;
+    out->games_layout_saved = clock_state.preferences_saved &&
+        clock_state.saved_preferences.games_layout == clock_state.preferences.games_layout;
     out->checkpoint_status = clock_state.checkpoint_status;
     if(!clock_state.preferences.ntp_enabled)
         out->status = CLOCK_MANUAL;

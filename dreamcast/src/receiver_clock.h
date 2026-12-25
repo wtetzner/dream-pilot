@@ -34,6 +34,9 @@ struct receiver_clock_snapshot {
     bool zone_saved;
     bool ntp_enabled, ntp_saved;
     bool checkpoint, checkpoint_saved;
+    bool force_vga, force_vga_saved;
+    uint8_t games_layout;
+    bool games_layout_saved;
     enum receiver_settings_status checkpoint_status;
 };
 
@@ -68,6 +71,10 @@ bool receiver_clock_set_manual(const struct receiver_clock_time *local,
                                enum receiver_settings_status *checkpoint_status);
 enum receiver_settings_status receiver_clock_set_checkpoint(bool enabled);
 bool receiver_clock_checkpoint_enabled(void);
+enum receiver_settings_status receiver_clock_set_force_vga(bool enabled);
+bool receiver_clock_force_vga_enabled(void);
+enum receiver_settings_status receiver_clock_set_games_layout(uint8_t layout);
+uint8_t receiver_clock_games_layout(void);
 void receiver_clock_read(struct receiver_clock_snapshot *out);
 
 #endif

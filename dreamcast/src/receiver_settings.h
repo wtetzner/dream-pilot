@@ -24,10 +24,19 @@ enum receiver_system_language {
     RECEIVER_LANG_COUNT = 6,
 };
 
+enum receiver_games_layout {
+    RECEIVER_GAMES_LAYOUT_LIST = 0,
+    RECEIVER_GAMES_LAYOUT_GRID = 1,
+    RECEIVER_GAMES_LAYOUT_COMPACT = 2,
+    RECEIVER_GAMES_LAYOUT_COUNT = 3,
+};
+
 struct receiver_preferences {
     size_t zone;
     bool checkpoint;
     bool ntp_enabled;
+    bool force_vga;
+    uint8_t games_layout;
 };
 
 struct receiver_system_settings {

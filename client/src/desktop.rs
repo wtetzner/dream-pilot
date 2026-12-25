@@ -49,6 +49,17 @@ pub(super) fn games(endpoint: &Endpoint) -> Result<Vec<DesktopGame>, String> {
     games::list_detailed(&mut endpoint.clone())
 }
 
-pub(super) fn launch(endpoint: &Endpoint, slot: u16) -> Result<String, String> {
-    games::launch(&mut endpoint.clone(), slot)
+pub(super) fn game_cover(
+    endpoint: &Endpoint,
+    game_index: usize,
+) -> Result<crate::vmu_ops::PixelImage, String> {
+    games::fetch_cover(&mut endpoint.clone(), game_index)
+}
+
+pub(super) fn launch_with_vga(
+    endpoint: &Endpoint,
+    slot: u16,
+    vga_override: Option<bool>,
+) -> Result<String, String> {
+    games::launch_with_vga(&mut endpoint.clone(), slot, vga_override)
 }

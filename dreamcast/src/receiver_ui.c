@@ -1,7 +1,9 @@
 #include "receiver_ui.h"
 #include "receiver_timezones.h"
 
+#include <ctype.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 enum {
@@ -10,11 +12,45 @@ enum {
 };
 
 const char *receiver_ui_filter_name(size_t filter) {
-    if(filter == UI_FILTER_ALL)
-        return "All games";
-    if(filter == UI_FILTER_FAVORITES)
-        return "Favorites";
-    return gdemu_collection_name(filter - UI_FILTER_COLLECTION);
+    switch(filter) {
+        case UI_FILTER_ALL: return "All games";
+        case UI_FILTER_FAVORITES: return "Favorites";
+        case UI_FILTER_NON_VGA: return "Non-VGA";
+        case UI_FILTER_VGA: return "VGA supported";
+        case UI_FILTER_MULTIDISC: return "Multi-disc";
+        case UI_FILTER_WINCE: return "Windows CE";
+        case UI_FILTER_REGION_U: return "Region: USA (U)";
+        case UI_FILTER_REGION_J: return "Region: Japan (J)";
+        case UI_FILTER_REGION_E: return "Region: Europe (E)";
+        default: return gdemu_collection_name(filter - UI_FILTER_COLLECTION);
+    }
+}
+
+size_t receiver_ui_filter_count(void) {
+    return UI_FILTER_COLLECTION + gdemu_collection_count();
+}
+
+const char *receiver_ui_sort_name(unsigned sort) {
+    static const char *const names[UI_SORT_COUNT] = {
+        "Catalog (slot)",
+        "Title (A-Z)",
+        "Title (Z-A)",
+        "Date (oldest)",
+        "Date (newest)",
+        "Region",
+        "Non-VGA first",
+        "VGA first",
+    };
+    return sort < UI_SORT_COUNT ? names[sort] : names[0];
+}
+
+const char *receiver_ui_layout_name(unsigned layout) {
+    static const char *const names[RECEIVER_GAMES_LAYOUT_COUNT] = {
+        "List",
+        "Cover Grid",
+        "Compact",
+    };
+    return layout < RECEIVER_GAMES_LAYOUT_COUNT ? names[layout] : names[0];
 }
 
 const char *receiver_ui_language_name(unsigned language) {
@@ -94,14 +130,161 @@ int receiver_ui_vmu_preset_match(const struct target_appearance *appearance) {
 }
 
 static bool game_matches(const struct gdemu_game *game, size_t filter) {
-    if(filter == UI_FILTER_ALL)
-        return true;
-    if(filter == UI_FILTER_FAVORITES)
-        return game->favorite;
-    for(size_t i = 0; i < game->collection_count; ++i)
-        if(game->collections[i] == filter - UI_FILTER_COLLECTION)
-            return true;
-    return false;
+    switch(filter) {
+        case UI_FILTER_ALL: return true;
+        case UI_FILTER_FAVORITES: return game->favorite;
+        case UI_FILTER_NON_VGA: return game->vga == GDEMU_VGA_NO;
+        case UI_FILTER_VGA: return game->vga == GDEMU_VGA_YES;
+        case UI_FILTER_MULTIDISC: return gdemu_game_disc_count(game) > 1;
+        case UI_FILTER_WINCE: return game->wince;
+        case UI_FILTER_REGION_U: return strchr(game->region, 'U') != NULL;
+        case UI_FILTER_REGION_J: return strchr(game->region, 'J') != NULL;
+        case UI_FILTER_REGION_E: return strchr(game->region, 'E') != NULL;
+        default:
+            for(size_t i = 0; i < game->collection_count; ++i)
+                if(game->collections[i] == filter - UI_FILTER_COLLECTION)
+                    return true;
+            return false;
+    }
+}
+
+size_t receiver_ui_filter_game_count(size_t filter) {
+    size_t count, matches = 0;
+    const struct gdemu_game *games = gdemu_games(&count);
+    for(size_t i = 0; i < count; ++i)
+        if(game_matches(&games[i], filter))
+            ++matches;
+    return matches;
+}
+
+static size_t scroll_to_selection(size_t scroll, size_t selected, size_t count,
+                                  size_t rows);
+
+static int cmp_ci(const char *a, const char *b) {
+    for(;;) {
+        int ca = tolower((unsigned char)*a++);
+        int cb = tolower((unsigned char)*b++);
+        if(ca != cb || !ca)
+            return ca - cb;
+    }
+}
+
+static int vga_rank(uint8_t vga, bool non_vga_first) {
+    if(non_vga_first) {
+        if(vga == GDEMU_VGA_NO) return 0;
+        if(vga == GDEMU_VGA_YES) return 1;
+        return 2;
+    }
+    if(vga == GDEMU_VGA_YES) return 0;
+    if(vga == GDEMU_VGA_NO) return 1;
+    return 2;
+}
+
+static const struct gdemu_game *sort_games_ctx;
+static unsigned sort_mode_ctx;
+
+static int compare_visible_games(const void *a, const void *b) {
+    uint16_t ia = *(const uint16_t *)a;
+    uint16_t ib = *(const uint16_t *)b;
+    const struct gdemu_game *ga = &sort_games_ctx[ia];
+    const struct gdemu_game *gb = &sort_games_ctx[ib];
+    int cmp = 0;
+    switch(sort_mode_ctx) {
+        case UI_SORT_TITLE_ASC:
+            cmp = cmp_ci(ga->title, gb->title);
+            break;
+        case UI_SORT_TITLE_DESC:
+            cmp = cmp_ci(gb->title, ga->title);
+            break;
+        case UI_SORT_SLOT:
+            cmp = (int)ga->slot - (int)gb->slot;
+            break;
+        case UI_SORT_DATE_ASC:
+        case UI_SORT_DATE_DESC: {
+            bool ha = ga->release_date[0] != '\0';
+            bool hb = gb->release_date[0] != '\0';
+            if(ha != hb)
+                cmp = ha ? -1 : 1;
+            else if(ha)
+                cmp = sort_mode_ctx == UI_SORT_DATE_ASC ?
+                      strcmp(ga->release_date, gb->release_date) :
+                      strcmp(gb->release_date, ga->release_date);
+            break;
+        }
+        case UI_SORT_REGION: {
+            bool ha = ga->region[0] != '\0';
+            bool hb = gb->region[0] != '\0';
+            if(ha != hb)
+                cmp = ha ? -1 : 1;
+            else if(ha)
+                cmp = strcmp(ga->region, gb->region);
+            break;
+        }
+        case UI_SORT_NON_VGA:
+            cmp = vga_rank(ga->vga, true) - vga_rank(gb->vga, true);
+            break;
+        case UI_SORT_VGA:
+            cmp = vga_rank(ga->vga, false) - vga_rank(gb->vga, false);
+            break;
+        default:
+            break;
+    }
+    if(cmp != 0)
+        return cmp;
+    cmp = cmp_ci(ga->title, gb->title);
+    if(cmp != 0)
+        return cmp;
+    return (int)ga->slot - (int)gb->slot;
+}
+
+static void scroll_games_to_selection(struct receiver_ui *ui) {
+    if(!ui->visible_count) {
+        ui->selected = 0;
+        ui->scroll = 0;
+        return;
+    }
+    if(ui->selected >= ui->visible_count)
+        ui->selected = ui->visible_count - 1;
+    if(ui->games_layout == RECEIVER_GAMES_LAYOUT_GRID) {
+        size_t total_rows = (ui->visible_count + RECEIVER_UI_GRID_COLS - 1u) /
+                            RECEIVER_UI_GRID_COLS;
+        size_t sel_row = ui->selected / RECEIVER_UI_GRID_COLS;
+        size_t row_scroll = scroll_to_selection(ui->scroll / RECEIVER_UI_GRID_COLS,
+                                                sel_row, total_rows, RECEIVER_UI_GRID_ROWS);
+        ui->scroll = row_scroll * RECEIVER_UI_GRID_COLS;
+    }
+    else if(ui->games_layout == RECEIVER_GAMES_LAYOUT_COMPACT) {
+        ui->scroll = scroll_to_selection(ui->scroll, ui->selected,
+                                         ui->visible_count, RECEIVER_UI_COMPACT_ROWS);
+    }
+    else {
+        ui->scroll = scroll_to_selection(ui->scroll, ui->selected,
+                                         ui->visible_count, RECEIVER_UI_GAME_ROWS);
+    }
+}
+
+static void sort_visible(struct receiver_ui *ui, bool preserve_selection) {
+    size_t count;
+    const struct gdemu_game *games = gdemu_games(&count);
+    bool have_prev = preserve_selection && ui->visible_count && ui->selected < ui->visible_count;
+    uint16_t prev_game = have_prev ? ui->visible[ui->selected] : 0;
+
+    if(ui->visible_count > 1) {
+        sort_games_ctx = games;
+        sort_mode_ctx = ui->game_sort;
+        qsort(ui->visible, ui->visible_count, sizeof(ui->visible[0]), compare_visible_games);
+    }
+    ui->selected = 0;
+    if(have_prev) {
+        for(size_t i = 0; i < ui->visible_count; ++i) {
+            if(ui->visible[i] == prev_game) {
+                ui->selected = i;
+                break;
+            }
+        }
+    }
+    ui->scroll = 0;
+    scroll_games_to_selection(ui);
 }
 
 static void select_filter(struct receiver_ui *ui, size_t filter, bool from_collections) {
@@ -112,10 +295,178 @@ static void select_filter(struct receiver_ui *ui, size_t filter, bool from_colle
         UI_GAMES_COLLECTION : UI_GAMES_LIST;
     ui->selected = 0;
     ui->scroll = 0;
+    ui->launch_vga_override = GDEMU_FORCE_VGA_DEFAULT;
     ui->visible_count = 0;
     for(size_t i = 0; i < count; ++i)
         if(game_matches(&games[i], filter))
             ui->visible[ui->visible_count++] = (uint16_t)i;
+    sort_visible(ui, false);
+}
+
+static void jump_label_for_game(const struct gdemu_game *game, unsigned sort,
+                                char out[12]) {
+    switch(sort) {
+        case UI_SORT_TITLE_ASC:
+        case UI_SORT_TITLE_DESC: {
+            unsigned char c = (unsigned char)game->title[0];
+            if(isalpha(c)) {
+                out[0] = (char)toupper(c);
+                out[1] = '\0';
+            }
+            else {
+                out[0] = '#';
+                out[1] = '\0';
+            }
+            return;
+        }
+        case UI_SORT_DATE_ASC:
+        case UI_SORT_DATE_DESC:
+            if(isdigit((unsigned char)game->release_date[0]) &&
+               isdigit((unsigned char)game->release_date[1]) &&
+               isdigit((unsigned char)game->release_date[2]) &&
+               isdigit((unsigned char)game->release_date[3])) {
+                memcpy(out, game->release_date, 4);
+                out[4] = '\0';
+            }
+            else {
+                out[0] = '?';
+                out[1] = '\0';
+            }
+            return;
+        case UI_SORT_REGION:
+            if(game->region[0])
+                snprintf(out, 12, "%s", game->region);
+            else {
+                out[0] = '?';
+                out[1] = '\0';
+            }
+            return;
+        case UI_SORT_NON_VGA:
+        case UI_SORT_VGA:
+            if(game->vga == GDEMU_VGA_NO)
+                snprintf(out, 12, "No VGA");
+            else if(game->vga == GDEMU_VGA_YES)
+                snprintf(out, 12, "VGA");
+            else
+                snprintf(out, 12, "Unknown");
+            return;
+        default:
+            snprintf(out, 12, "%02u", (unsigned)game->slot);
+            return;
+    }
+}
+
+static bool visible_titles_monotonic(const struct receiver_ui *ui,
+                                     const struct gdemu_game *games, size_t count) {
+    int prev = -1;
+    for(size_t i = 0; i < ui->visible_count; ++i) {
+        if(ui->visible[i] >= count)
+            continue;
+        unsigned char c = (unsigned char)games[ui->visible[i]].title[0];
+        int bucket = isalpha(c) ? toupper(c) : 0;
+        if(bucket < prev)
+            return false;
+        prev = bucket;
+    }
+    return true;
+}
+
+size_t receiver_ui_jump_groups(const struct receiver_ui *ui,
+                               struct receiver_ui_jump_group *out,
+                               size_t max_groups) {
+    if(!ui || !out || !max_groups || !ui->visible_count)
+        return 0;
+    size_t count;
+    const struct gdemu_game *games = gdemu_games(&count);
+    unsigned effective_sort = ui->game_sort;
+    if(effective_sort == UI_SORT_SLOT) {
+        if(visible_titles_monotonic(ui, games, count)) {
+            effective_sort = UI_SORT_TITLE_ASC;
+        }
+        else {
+            size_t target = max_groups < 12 ? max_groups : 12;
+            size_t groups = ui->visible_count < target ? ui->visible_count : target;
+            size_t n = 0;
+            for(size_t g = 0; g < groups; ++g) {
+                size_t first = (g * ui->visible_count) / groups;
+                size_t next = ((g + 1) * ui->visible_count) / groups;
+                if(next <= first || ui->visible[first] >= count)
+                    continue;
+                snprintf(out[n].label, sizeof(out[n].label), "#%02u",
+                         (unsigned)games[ui->visible[first]].slot);
+                out[n].first = first;
+                out[n].count = next - first;
+                ++n;
+            }
+            return n;
+        }
+    }
+    size_t n = 0;
+    for(size_t i = 0; i < ui->visible_count; ++i) {
+        if(ui->visible[i] >= count)
+            continue;
+        char label[12];
+        jump_label_for_game(&games[ui->visible[i]], effective_sort, label);
+        if(n > 0 && strcmp(out[n - 1].label, label) == 0) {
+            ++out[n - 1].count;
+            continue;
+        }
+        if(n >= max_groups)
+            break;
+        snprintf(out[n].label, sizeof(out[n].label), "%s", label);
+        out[n].first = i;
+        out[n].count = 1;
+        ++n;
+    }
+    return n;
+}
+
+static void sync_jump_selection(struct receiver_ui *ui) {
+    struct receiver_ui_jump_group groups[RECEIVER_UI_JUMP_MAX];
+    size_t n = receiver_ui_jump_groups(ui, groups, RECEIVER_UI_JUMP_MAX);
+    ui->jump_selected = 0;
+    for(size_t i = 0; i < n; ++i) {
+        if(ui->selected >= groups[i].first &&
+           ui->selected < groups[i].first + groups[i].count) {
+            ui->jump_selected = i;
+            break;
+        }
+    }
+}
+
+static size_t navigate_games_grid(size_t selected, size_t count, unsigned direction) {
+    if(!count)
+        return 0;
+    if(direction == UI_LEFT)
+        return selected ? selected - 1 : count - 1;
+    if(direction == UI_RIGHT)
+        return (selected + 1) % count;
+    if(direction == UI_UP) {
+        if(selected >= RECEIVER_UI_GRID_COLS)
+            return selected - RECEIVER_UI_GRID_COLS;
+        size_t col = selected % RECEIVER_UI_GRID_COLS;
+        size_t last_row = (count - 1u) / RECEIVER_UI_GRID_COLS;
+        size_t candidate = last_row * RECEIVER_UI_GRID_COLS + col;
+        return candidate < count ? candidate : count - 1;
+    }
+    if(direction == UI_DOWN) {
+        if(selected + RECEIVER_UI_GRID_COLS < count)
+            return selected + RECEIVER_UI_GRID_COLS;
+        size_t cur_row = selected / RECEIVER_UI_GRID_COLS;
+        size_t last_row = (count - 1u) / RECEIVER_UI_GRID_COLS;
+        if(cur_row < last_row)
+            return count - 1;
+        size_t col = selected % RECEIVER_UI_GRID_COLS;
+        return col < count ? col : count - 1;
+    }
+    return selected;
+}
+
+void receiver_ui_set_games_layout(struct receiver_ui *ui, uint8_t layout) {
+    if(!ui || layout >= RECEIVER_GAMES_LAYOUT_COUNT)
+        return;
+    ui->games_layout = layout;
+    scroll_games_to_selection(ui);
 }
 
 static size_t scroll_to_selection(size_t scroll, size_t selected, size_t count,
@@ -132,7 +483,7 @@ static void open_collections(struct receiver_ui *ui) {
     ui->games_view = UI_GAMES_COLLECTIONS;
     ui->filter_selected = ui->filter;
     ui->filter_scroll = scroll_to_selection(ui->filter_scroll, ui->filter_selected,
-        UI_FILTER_COLLECTION + gdemu_collection_count(), RECEIVER_UI_FILTER_ROWS);
+        receiver_ui_filter_count(), RECEIVER_UI_FILTER_ROWS);
 }
 
 static size_t navigate_list(size_t selected, size_t count, size_t rows,
@@ -174,6 +525,10 @@ static unsigned navigation_direction(struct receiver_ui *ui, unsigned buttons,
 }
 
 static void switch_tab(struct receiver_ui *ui, bool backwards) {
+    if(ui->tab == UI_TAB_GAMES && ui->games_view == UI_GAMES_DISC_PICKER)
+        ui->games_view = ui->games_disc_parent;
+    if(ui->tab == UI_TAB_GAMES && ui->games_view == UI_GAMES_OPTIONS)
+        ui->games_view = ui->games_options_parent;
     if(ui->tab == UI_TAB_SYSTEM)
         ui->system_view = UI_SYSTEM_OVERVIEW;
     if(ui->tab == UI_TAB_VMUS &&
@@ -466,7 +821,31 @@ static struct receiver_ui_event text_edit_commit(struct receiver_ui *ui, bool bu
 struct receiver_ui_event receiver_ui_key_event(struct receiver_ui *ui,
     enum receiver_ui_key key, char ch, bool busy) {
     const struct receiver_ui_event none = {0};
-    if(!ui || ui->tab != UI_TAB_SYSTEM || ui->system_view != UI_SYSTEM_TEXT_EDIT)
+    if(!ui)
+        return none;
+    if(ui->tab == UI_TAB_GAMES &&
+       (ui->games_view == UI_GAMES_LIST || ui->games_view == UI_GAMES_COLLECTION)) {
+        if(key == UI_KEY_CHAR && isalnum((unsigned char)ch) && ui->visible_count) {
+            size_t count;
+            const struct gdemu_game *games = gdemu_games(&count);
+            int target = toupper((unsigned char)ch);
+            for(size_t step = 1; step <= ui->visible_count; ++step) {
+                size_t idx = (ui->selected + step) % ui->visible_count;
+                if(ui->visible[idx] >= count)
+                    continue;
+                int lead = toupper((unsigned char)games[ui->visible[idx]].title[0]);
+                if(lead == target) {
+                    if(idx != ui->selected)
+                        ui->launch_vga_override = GDEMU_FORCE_VGA_DEFAULT;
+                    ui->selected = idx;
+                    scroll_games_to_selection(ui);
+                    break;
+                }
+            }
+        }
+        return none;
+    }
+    if(ui->tab != UI_TAB_SYSTEM || ui->system_view != UI_SYSTEM_TEXT_EDIT)
         return none;
     switch(key) {
         case UI_KEY_NONE:
@@ -567,6 +946,20 @@ static struct receiver_ui_event update_system(struct receiver_ui *ui, unsigned p
                         .slot = !snapshot->system_settings.autostart,
                     };
                 return none;
+            case UI_SYSTEM_FORCE_VGA:
+                return (struct receiver_ui_event){
+                    .action = UI_ACTION_FORCE_VGA,
+                    .slot = !snapshot->force_vga,
+                };
+            case UI_SYSTEM_GAMES_VIEW: {
+                unsigned next = ((unsigned)snapshot->default_games_layout + 1u) %
+                                RECEIVER_GAMES_LAYOUT_COUNT;
+                receiver_ui_set_games_layout(ui, (uint8_t)next);
+                return (struct receiver_ui_event){
+                    .action = UI_ACTION_GAMES_LAYOUT,
+                    .slot = next,
+                };
+            }
             case UI_SYSTEM_EXIT_BIOS:
                 ui->system_view = UI_SYSTEM_BIOS_CONFIRM;
                 return none;
@@ -1256,6 +1649,46 @@ void receiver_ui_vmu_complete(struct receiver_ui *ui, enum receiver_ui_action ac
         vmu_notice(ui, NULL);
 }
 
+bool receiver_ui_selected_game(const struct receiver_ui *ui, size_t *game_index) {
+    if(!ui || ui->tab != UI_TAB_GAMES || ui->games_view == UI_GAMES_COLLECTIONS ||
+       !ui->visible_count || ui->selected >= ui->visible_count)
+        return false;
+    if(game_index)
+        *game_index = ui->visible[ui->selected];
+    return true;
+}
+
+size_t receiver_ui_visible_grid_games(const struct receiver_ui *ui,
+                                      uint16_t out[RECEIVER_UI_GRID_VISIBLE]) {
+    if(!ui || !out || ui->tab != UI_TAB_GAMES ||
+       ui->games_view == UI_GAMES_COLLECTIONS ||
+       ui->games_layout != RECEIVER_GAMES_LAYOUT_GRID ||
+       !ui->visible_count)
+        return 0;
+    size_t n = 0;
+    for(size_t i = 0; i < RECEIVER_UI_GRID_VISIBLE && ui->scroll + i < ui->visible_count; ++i)
+        out[n++] = ui->visible[ui->scroll + i];
+    return n;
+}
+
+static void apply_filter_in_options(struct receiver_ui *ui, size_t filter) {
+    size_t count;
+    const struct gdemu_game *games = gdemu_games(&count);
+    ui->filter = filter;
+    ui->games_options_parent = filter == UI_FILTER_ALL ? UI_GAMES_LIST : UI_GAMES_COLLECTION;
+    ui->selected = 0;
+    ui->scroll = 0;
+    ui->launch_vga_override = GDEMU_FORCE_VGA_DEFAULT;
+    ui->visible_count = 0;
+    for(size_t i = 0; i < count; ++i)
+        if(game_matches(&games[i], filter))
+            ui->visible[ui->visible_count++] = (uint16_t)i;
+    sort_visible(ui, false);
+    sync_jump_selection(ui);
+    if(!ui->visible_count && ui->games_options_row == 4)
+        ui->games_options_row = 3;
+}
+
 void receiver_ui_init(struct receiver_ui *ui, bool has_games, bool native_catalog,
                       bool waiting_to_dial) {
     memset(ui, 0, sizeof(*ui));
@@ -1290,14 +1723,121 @@ struct receiver_ui_event receiver_ui_update(struct receiver_ui *ui, unsigned but
         return event;
 
     bool editing_text = ui->tab == UI_TAB_SYSTEM && ui->system_view == UI_SYSTEM_TEXT_EDIT;
-    if(!editing_text && (pressed & (UI_PREV_TAB | UI_NEXT_TAB | UI_START))) {
+    unsigned tab_mask = ui->tab == UI_TAB_GAMES ?
+        (UI_PREV_TAB | UI_NEXT_TAB) : (UI_PREV_TAB | UI_NEXT_TAB | UI_START);
+    if(!editing_text && (pressed & tab_mask)) {
         switch_tab(ui, (pressed & UI_PREV_TAB) != 0);
         update_vmu_icon_animation(ui, now_ms, snapshot);
         return event;
     }
 
     if(ui->tab == UI_TAB_GAMES) {
-        if(pressed & UI_X) {
+        if(ui->games_view == UI_GAMES_OPTIONS) {
+            unsigned rows = ui->visible_count ? 5u : 4u;
+            if(pressed & (UI_B | UI_START)) {
+                ui->games_view = ui->games_options_parent;
+            }
+            else if(direction == UI_UP) {
+                ui->games_options_row = ui->games_options_row ?
+                    ui->games_options_row - 1u : rows - 1u;
+            }
+            else if(direction == UI_DOWN) {
+                ui->games_options_row = (ui->games_options_row + 1u) % rows;
+            }
+            else if(ui->games_options_row == 0) {
+                struct receiver_ui_jump_group groups[RECEIVER_UI_JUMP_MAX];
+                size_t n = receiver_ui_jump_groups(ui, groups, RECEIVER_UI_JUMP_MAX);
+                if(n > 0) {
+                    if(ui->jump_selected >= n)
+                        ui->jump_selected = 0;
+                    if(direction == UI_LEFT)
+                        ui->jump_selected = ui->jump_selected ? ui->jump_selected - 1 : n - 1;
+                    else if(direction == UI_RIGHT)
+                        ui->jump_selected = (ui->jump_selected + 1) % n;
+                    else if(pressed & UI_A) {
+                        size_t next = groups[ui->jump_selected].first;
+                        if(next != ui->selected)
+                            ui->launch_vga_override = GDEMU_FORCE_VGA_DEFAULT;
+                        ui->selected = next;
+                        scroll_games_to_selection(ui);
+                        ui->games_view = ui->games_options_parent;
+                    }
+                }
+            }
+            else if(ui->games_options_row == 1) {
+                if(direction == UI_LEFT) {
+                    uint8_t next = (uint8_t)((ui->games_layout + RECEIVER_GAMES_LAYOUT_COUNT - 1u) %
+                                             RECEIVER_GAMES_LAYOUT_COUNT);
+                    receiver_ui_set_games_layout(ui, next);
+                }
+                else if(direction == UI_RIGHT || (pressed & UI_A)) {
+                    uint8_t next = (uint8_t)((ui->games_layout + 1u) % RECEIVER_GAMES_LAYOUT_COUNT);
+                    receiver_ui_set_games_layout(ui, next);
+                }
+            }
+            else if(ui->games_options_row == 2) {
+                if(direction == UI_LEFT) {
+                    ui->game_sort = (uint8_t)((ui->game_sort + UI_SORT_COUNT - 1u) % UI_SORT_COUNT);
+                    sort_visible(ui, true);
+                    sync_jump_selection(ui);
+                }
+                else if(direction == UI_RIGHT || (pressed & UI_A)) {
+                    ui->game_sort = (uint8_t)((ui->game_sort + 1u) % UI_SORT_COUNT);
+                    sort_visible(ui, true);
+                    sync_jump_selection(ui);
+                }
+            }
+            else if(ui->games_options_row == 3) {
+                size_t fc = receiver_ui_filter_count();
+                if(direction == UI_LEFT && fc > 0)
+                    apply_filter_in_options(ui, ui->filter ? ui->filter - 1 : fc - 1);
+                else if(direction == UI_RIGHT && fc > 0)
+                    apply_filter_in_options(ui, (ui->filter + 1) % fc);
+                else if(pressed & UI_A)
+                    open_collections(ui);
+            }
+            else if(ui->games_options_row == 4) {
+                /* Cycle: Default (0) -> Force On (2) -> Force Off (1) -> Default (0) */
+                if(direction == UI_RIGHT || (pressed & UI_A)) {
+                    ui->launch_vga_override = ui->launch_vga_override == GDEMU_FORCE_VGA_DEFAULT ?
+                        GDEMU_FORCE_VGA_ON :
+                        ui->launch_vga_override == GDEMU_FORCE_VGA_ON ?
+                        GDEMU_FORCE_VGA_OFF : GDEMU_FORCE_VGA_DEFAULT;
+                }
+                else if(direction == UI_LEFT) {
+                    ui->launch_vga_override = ui->launch_vga_override == GDEMU_FORCE_VGA_DEFAULT ?
+                        GDEMU_FORCE_VGA_OFF :
+                        ui->launch_vga_override == GDEMU_FORCE_VGA_OFF ?
+                        GDEMU_FORCE_VGA_ON : GDEMU_FORCE_VGA_DEFAULT;
+                }
+            }
+        }
+        else if(ui->games_view == UI_GAMES_DISC_PICKER) {
+            size_t count;
+            const struct gdemu_game *games = gdemu_games(&count);
+            if(!ui->visible_count || ui->selected >= ui->visible_count ||
+               ui->visible[ui->selected] >= count) {
+                ui->games_view = ui->games_disc_parent;
+            }
+            else {
+                const struct gdemu_game *game = &games[ui->visible[ui->selected]];
+                size_t disc_count = gdemu_game_disc_count(game);
+                if(pressed & UI_B)
+                    ui->games_view = ui->games_disc_parent;
+                else if(direction) {
+                    ui->disc_selected = navigate_list(ui->disc_selected, disc_count,
+                                                      RECEIVER_UI_DISC_ROWS, direction);
+                    ui->disc_scroll = scroll_to_selection(ui->disc_scroll, ui->disc_selected,
+                                                          disc_count, RECEIVER_UI_DISC_ROWS);
+                }
+                else if((pressed & UI_A) && !busy && ui->disc_selected < disc_count) {
+                    event.action = UI_ACTION_LAUNCH;
+                    event.slot = gdemu_game_disc_slot(game, ui->disc_selected);
+                    event.vga_override = ui->launch_vga_override;
+                }
+            }
+        }
+        else if(pressed & UI_X) {
             /* X is a shortcut to Favorites from any game view. Leaving a
                Favorites list via X always returns to the top level. */
             bool viewing_favorites = ui->games_view != UI_GAMES_COLLECTIONS &&
@@ -1310,12 +1850,18 @@ struct receiver_ui_event receiver_ui_update(struct receiver_ui *ui, unsigned but
             else if(pressed & UI_A)
                 select_filter(ui, ui->filter_selected, true);
             else {
-                size_t count = UI_FILTER_COLLECTION + gdemu_collection_count();
+                size_t count = receiver_ui_filter_count();
                 ui->filter_selected = navigate_list(ui->filter_selected, count,
                                                     RECEIVER_UI_FILTER_ROWS, direction);
                 ui->filter_scroll = scroll_to_selection(ui->filter_scroll,
                     ui->filter_selected, count, RECEIVER_UI_FILTER_ROWS);
             }
+        }
+        else if(pressed & UI_START) {
+            ui->games_options_parent = ui->games_view;
+            ui->games_view = UI_GAMES_OPTIONS;
+            ui->games_options_row = ui->visible_count ? 0u : 1u;
+            sync_jump_selection(ui);
         }
         else if(pressed & UI_B) {
             if(ui->games_view == UI_GAMES_COLLECTION)
@@ -1326,16 +1872,35 @@ struct receiver_ui_event receiver_ui_update(struct receiver_ui *ui, unsigned but
         else if(pressed & UI_Y)
             open_collections(ui);
         else if(direction) {
-            ui->selected = navigate_list(ui->selected, ui->visible_count,
-                                         RECEIVER_UI_GAME_ROWS, direction);
-            ui->scroll = scroll_to_selection(ui->scroll, ui->selected,
-                                             ui->visible_count, RECEIVER_UI_GAME_ROWS);
+            size_t next;
+            if(ui->games_layout == RECEIVER_GAMES_LAYOUT_GRID)
+                next = navigate_games_grid(ui->selected, ui->visible_count, direction);
+            else if(ui->games_layout == RECEIVER_GAMES_LAYOUT_COMPACT)
+                next = navigate_list(ui->selected, ui->visible_count,
+                                     RECEIVER_UI_COMPACT_ROWS, direction);
+            else
+                next = navigate_list(ui->selected, ui->visible_count,
+                                     RECEIVER_UI_GAME_ROWS, direction);
+            if(next != ui->selected)
+                ui->launch_vga_override = GDEMU_FORCE_VGA_DEFAULT;
+            ui->selected = next;
+            scroll_games_to_selection(ui);
         }
         else if((pressed & UI_A) && ui->visible_count && !busy) {
             size_t count;
             const struct gdemu_game *games = gdemu_games(&count);
-            event.action = UI_ACTION_LAUNCH;
-            event.slot = games[ui->visible[ui->selected]].slot;
+            const struct gdemu_game *game = &games[ui->visible[ui->selected]];
+            if(gdemu_game_disc_count(game) > 1) {
+                ui->games_disc_parent = ui->games_view;
+                ui->games_view = UI_GAMES_DISC_PICKER;
+                ui->disc_selected = 0;
+                ui->disc_scroll = 0;
+            }
+            else {
+                event.action = UI_ACTION_LAUNCH;
+                event.slot = game->slot;
+                event.vga_override = ui->launch_vga_override;
+            }
         }
     }
     else if(ui->tab == UI_TAB_VMUS) {

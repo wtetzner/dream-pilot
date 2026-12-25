@@ -1,5 +1,6 @@
 #include <dc/cdrom.h>
 #include <dc/g1ata.h>
+#include <kos/mutex.h>
 #include <kos/thread.h>
 #include <kos/timer.h>
 #include <ctype.h>
@@ -33,6 +34,20 @@ enum {
     SECTOR_SIZE = 2048,
     MAX_ISO_DIRECTORY = 4 * 1024 * 1024,
     MAX_CATALOG_SIZE = 4 * 1024 * 1024,
+    MAX_ARTWORK_ENTRIES = 9998,
+    COVER_CACHE_SLOTS = 24,
+};
+
+struct artwork_index_entry {
+    uint32_t game_index;
+    uint32_t data_offset;
+};
+
+struct cover_cache_slot {
+    bool valid;
+    size_t game_index;
+    uint32_t stamp;
+    uint8_t data[GDEMU_COVER_VQ_BYTES];
 };
 
 static bool available;
@@ -46,6 +61,13 @@ struct catalog {
 
 static struct catalog catalog;
 static const char *catalog_error = "GDEMU not detected.";
+static mutex_t artwork_lock = MUTEX_INITIALIZER;
+static uint32_t artwork_fad;
+static uint32_t artwork_size;
+static struct artwork_index_entry *artwork_index;
+static size_t artwork_count;
+static struct cover_cache_slot cover_cache[COVER_CACHE_SLOTS];
+static uint32_t cover_cache_clock;
 
 static uint8_t in8(uint32_t address) {
     return *(volatile uint8_t *)(uintptr_t)address;
@@ -329,14 +351,34 @@ static int compare_slots(const void *a, const void *b) {
     return (int)left->slot - (int)right->slot;
 }
 
+static int compare_u16(const void *a, const void *b) {
+    uint16_t left = *(const uint16_t *)a;
+    uint16_t right = *(const uint16_t *)b;
+    return (int)left - (int)right;
+}
+
 static void free_catalog(struct catalog *data) {
-    for(size_t i = 0; i < data->game_count; ++i)
+    for(size_t i = 0; i < data->game_count; ++i) {
         free(data->games[i].collections);
+        free(data->games[i].discs);
+    }
     for(size_t i = 0; i < data->collection_count; ++i)
         free(data->collections[i]);
     free(data->games);
     free(data->collections);
     memset(data, 0, sizeof(*data));
+}
+
+static struct gdemu_disc *add_disc(struct gdemu_game *game) {
+    if(game->disc_count >= GDEMU_MAX_DISCS)
+        return NULL;
+    void *next = realloc(game->discs, (game->disc_count + 1) * sizeof(*game->discs));
+    if(!next)
+        return NULL;
+    game->discs = next;
+    struct gdemu_disc *disc = &game->discs[game->disc_count++];
+    memset(disc, 0, sizeof(*disc));
+    return disc;
 }
 
 static struct gdemu_game *add_game(struct catalog *data) {
@@ -359,12 +401,52 @@ static struct gdemu_game *add_game(struct catalog *data) {
 
 static bool commit_catalog(struct catalog *data) {
     if(data->game_count) {
-        qsort(data->games, data->game_count, sizeof(*data->games), compare_slots);
+        size_t total_slots = 0;
         for(size_t i = 0; i < data->game_count; ++i) {
-            if(data->games[i].slot < 2 || !data->games[i].title[0] ||
-               (i && data->games[i - 1].slot == data->games[i].slot))
+            struct gdemu_game *g = &data->games[i];
+            if(!g->title[0])
                 return false;
+            if(g->discs && g->disc_count > 0) {
+                for(size_t d = 0; d < g->disc_count; ++d) {
+                    if(g->discs[d].slot < 2 || g->discs[d].slot > GDEMU_MAX_SLOT)
+                        return false;
+                    if(!g->discs[d].disc)
+                        g->discs[d].disc = (uint8_t)(d + 1);
+                }
+                g->slot = g->discs[0].slot;
+                if(g->disc_count == 1) {
+                    free(g->discs);
+                    g->discs = NULL;
+                }
+                total_slots += g->disc_count;
+            }
+            else {
+                if(g->slot < 2 || g->slot > GDEMU_MAX_SLOT)
+                    return false;
+                g->disc_count = 1;
+                total_slots += 1;
+            }
         }
+        qsort(data->games, data->game_count, sizeof(*data->games), compare_slots);
+        uint16_t *seen = malloc(total_slots * sizeof(*seen));
+        if(!seen)
+            return false;
+        size_t pos = 0;
+        for(size_t i = 0; i < data->game_count; ++i) {
+            size_t dc = gdemu_game_disc_count(&data->games[i]);
+            for(size_t d = 0; d < dc; ++d)
+                seen[pos++] = gdemu_game_disc_slot(&data->games[i], d);
+        }
+        qsort(seen, total_slots, sizeof(*seen), compare_u16);
+        bool dup = false;
+        for(size_t i = 1; i < total_slots; ++i)
+            if(seen[i - 1] == seen[i]) {
+                dup = true;
+                break;
+            }
+        free(seen);
+        if(dup)
+            return false;
     }
     free_catalog(&catalog);
     catalog = *data;
@@ -547,12 +629,12 @@ static bool unicode_escape(const char **p, unsigned digits, char **out, const ch
     return true;
 }
 
-static bool catalog_string(const char **p, char result[GDEMU_TITLE_SIZE]) {
+static bool catalog_string_buf(const char **p, char *result, size_t capacity, bool allow_empty) {
     char quote = *(*p)++;
     if(quote != '"' && quote != '\'')
         return false;
     char *out = result;
-    const char *end = result + GDEMU_TITLE_SIZE - 1;
+    const char *end = result + capacity - 1;
     while(**p && **p != quote) {
         unsigned char c = (unsigned char)*(*p)++;
         if(c == '\\' && quote == '"') {
@@ -574,7 +656,13 @@ static bool catalog_string(const char **p, char result[GDEMU_TITLE_SIZE]) {
         return false;
     ++*p;
     *out = '\0';
+    if(allow_empty)
+        return true;
     return *result && strspn(result, " ") != strlen(result);
+}
+
+static bool catalog_string(const char **p, char result[GDEMU_TITLE_SIZE]) {
+    return catalog_string_buf(p, result, GDEMU_TITLE_SIZE, false);
 }
 
 static bool collection_array(const char **p, struct catalog *data, struct gdemu_game *game) {
@@ -600,17 +688,49 @@ static bool is_catalog_template(const char *text) {
            strncmp(text, "# VMU Bridge empty template", sizeof("# VMU Bridge empty template") - 1) == 0;
 }
 
+static bool parse_peripherals_hex(const char *text, uint32_t *out) {
+    if(!text || !text[0])
+        return false;
+    size_t len = strlen(text);
+    if(len > 8)
+        return false;
+    uint32_t value = 0;
+    for(size_t i = 0; i < len; ++i) {
+        int digit = hex_digit((unsigned char)text[i]);
+        if(digit < 0)
+            return false;
+        value = (value << 4) | (uint32_t)digit;
+    }
+    *out = value;
+    return true;
+}
+
 static bool parse_toml(const char *p) {
     enum {
-        GAME_SLOT = 1,
-        GAME_TITLE = 2,
-        GAME_FAVORITE = 4,
-        GAME_COLLECTIONS = 8,
+        GAME_SLOT = 1u << 0,
+        GAME_TITLE = 1u << 1,
+        GAME_FAVORITE = 1u << 2,
+        GAME_COLLECTIONS = 1u << 3,
+        GAME_PRODUCT_ID = 1u << 4,
+        GAME_REGION = 1u << 5,
+        GAME_COVER = 1u << 6,
+        GAME_VERSION = 1u << 7,
+        GAME_RELEASE_DATE = 1u << 8,
+        GAME_MAKER = 1u << 9,
+        GAME_PERIPHERALS = 1u << 10,
+        GAME_VGA = 1u << 11,
+        GAME_WINCE = 1u << 12,
+        GAME_FORCE_VGA = 1u << 13,
+        DISC_SLOT = 1,
+        DISC_NUMBER = 2,
+        DISC_LABEL = 4,
     };
     struct catalog parsed = {0};
     struct gdemu_game *game = NULL;
-    bool version = false, empty_games = false;
-    unsigned fields = 0;
+    struct gdemu_disc *disc = NULL;
+    unsigned version = 0;
+    bool empty_games = false;
+    unsigned fields = 0, disc_fields = 0;
     /* A UTF-8 BOM is sometimes added by text editors. */
     (void)take(&p, "\xef\xbb\xbf");
     /* The base receiver has space reserved for a generated catalog. If the
@@ -619,10 +739,17 @@ static bool parse_toml(const char *p) {
         return false;
     skip_trivia(&p);
     while(*p) {
-        if(take(&p, "[[games]]")) {
+        if(take(&p, "[[games.discs]]")) {
+            if(version < 2 || !game || (fields & GAME_SLOT) || !(disc = add_disc(game)))
+                goto fail;
+            disc_fields = 0;
+        }
+        else if(take(&p, "[[games]]")) {
             if(!version || empty_games || !(game = add_game(&parsed)))
                 goto fail;
+            disc = NULL;
             fields = 0;
+            disc_fields = 0;
         }
         else {
             const char *key = p;
@@ -636,9 +763,9 @@ static bool parse_toml(const char *p) {
             if(!game) {
                 if(length == 7 && !strncmp(key, "version", length) && !version) {
                     unsigned value;
-                    if(!decimal(&p, &value) || value != 1)
+                    if(!decimal(&p, &value) || (value != 1 && value != 2))
                         goto fail;
-                    version = true;
+                    version = value;
                 }
                 else if(length == 5 && !strncmp(key, "games", length) && !empty_games) {
                     if(!take(&p, "["))
@@ -651,7 +778,31 @@ static bool parse_toml(const char *p) {
                 else
                     goto fail;
             }
-            else if(length == 4 && !strncmp(key, "slot", length) && !(fields & GAME_SLOT)) {
+            else if(disc) {
+                if(length == 4 && !strncmp(key, "slot", length) && !(disc_fields & DISC_SLOT)) {
+                    unsigned slot;
+                    if(!decimal(&p, &slot) || slot < 2)
+                        goto fail;
+                    disc->slot = (uint16_t)slot;
+                    disc_fields |= DISC_SLOT;
+                }
+                else if(length == 4 && !strncmp(key, "disc", length) && !(disc_fields & DISC_NUMBER)) {
+                    unsigned num;
+                    if(!decimal(&p, &num) || num < 1 || num > GDEMU_MAX_DISCS)
+                        goto fail;
+                    disc->disc = (uint8_t)num;
+                    disc_fields |= DISC_NUMBER;
+                }
+                else if(length == 5 && !strncmp(key, "label", length) && !(disc_fields & DISC_LABEL)) {
+                    if(!catalog_string_buf(&p, disc->label, sizeof(disc->label), true))
+                        goto fail;
+                    disc_fields |= DISC_LABEL;
+                }
+                else
+                    goto fail;
+            }
+            else if(length == 4 && !strncmp(key, "slot", length) &&
+                    !(fields & GAME_SLOT) && !game->disc_count) {
                 unsigned slot;
                 if(!decimal(&p, &slot) || slot < 2)
                     goto fail;
@@ -662,6 +813,79 @@ static bool parse_toml(const char *p) {
                 if(!catalog_string(&p, game->title))
                     goto fail;
                 fields |= GAME_TITLE;
+            }
+            else if(length == 10 && !strncmp(key, "product_id", length) && !(fields & GAME_PRODUCT_ID)) {
+                if(!catalog_string_buf(&p, game->product_id, sizeof(game->product_id), true))
+                    goto fail;
+                fields |= GAME_PRODUCT_ID;
+            }
+            else if(length == 6 && !strncmp(key, "region", length) && !(fields & GAME_REGION)) {
+                if(!catalog_string_buf(&p, game->region, sizeof(game->region), true))
+                    goto fail;
+                fields |= GAME_REGION;
+            }
+            else if(length == 5 && !strncmp(key, "cover", length) && !(fields & GAME_COVER)) {
+                char ignore[GDEMU_TITLE_SIZE];
+                if(!catalog_string_buf(&p, ignore, sizeof(ignore), true))
+                    goto fail;
+                fields |= GAME_COVER;
+            }
+            else if(length == 7 && !strncmp(key, "version", length) && !(fields & GAME_VERSION)) {
+                if(!catalog_string_buf(&p, game->version, sizeof(game->version), true))
+                    goto fail;
+                fields |= GAME_VERSION;
+            }
+            else if(length == 12 && !strncmp(key, "release_date", length) && !(fields & GAME_RELEASE_DATE)) {
+                if(!catalog_string_buf(&p, game->release_date, sizeof(game->release_date), true))
+                    goto fail;
+                fields |= GAME_RELEASE_DATE;
+            }
+            else if(length == 5 && !strncmp(key, "maker", length) && !(fields & GAME_MAKER)) {
+                if(!catalog_string_buf(&p, game->maker, sizeof(game->maker), true))
+                    goto fail;
+                fields |= GAME_MAKER;
+            }
+            else if(length == 11 && !strncmp(key, "peripherals", length) && !(fields & GAME_PERIPHERALS)) {
+                char hex[16];
+                if(!catalog_string_buf(&p, hex, sizeof(hex), true))
+                    goto fail;
+                if(hex[0]) {
+                    uint32_t mask = 0;
+                    if(!parse_peripherals_hex(hex, &mask))
+                        goto fail;
+                    game->peripherals = mask;
+                    game->has_peripherals = true;
+                    if(game->vga == GDEMU_VGA_UNKNOWN)
+                        game->vga = (mask & GDEMU_PERIPH_VGA) ? GDEMU_VGA_YES : GDEMU_VGA_NO;
+                    if(mask & GDEMU_PERIPH_WINCE)
+                        game->wince = true;
+                }
+                fields |= GAME_PERIPHERALS;
+            }
+            else if(length == 3 && !strncmp(key, "vga", length) && !(fields & GAME_VGA)) {
+                if(take(&p, "true"))
+                    game->vga = GDEMU_VGA_YES;
+                else if(take(&p, "false"))
+                    game->vga = GDEMU_VGA_NO;
+                else
+                    goto fail;
+                fields |= GAME_VGA;
+            }
+            else if(length == 5 && !strncmp(key, "wince", length) && !(fields & GAME_WINCE)) {
+                if(take(&p, "true"))
+                    game->wince = true;
+                else if(!take(&p, "false"))
+                    goto fail;
+                fields |= GAME_WINCE;
+            }
+            else if(length == 9 && !strncmp(key, "force_vga", length) && !(fields & GAME_FORCE_VGA)) {
+                if(take(&p, "true"))
+                    game->force_vga = GDEMU_FORCE_VGA_ON;
+                else if(take(&p, "false"))
+                    game->force_vga = GDEMU_FORCE_VGA_OFF;
+                else
+                    goto fail;
+                fields |= GAME_FORCE_VGA;
             }
             else if(length == 8 && !strncmp(key, "favorite", length) && !(fields & GAME_FAVORITE)) {
                 if(take(&p, "true"))
@@ -687,6 +911,177 @@ static bool parse_toml(const char *p) {
 fail:
     free_catalog(&parsed);
     return false;
+}
+
+static void clear_artwork(void) {
+    mutex_lock(&artwork_lock);
+    free(artwork_index);
+    artwork_index = NULL;
+    artwork_count = 0;
+    artwork_fad = 0;
+    artwork_size = 0;
+    memset(cover_cache, 0, sizeof(cover_cache));
+    cover_cache_clock = 0;
+    mutex_unlock(&artwork_lock);
+}
+
+static void load_artwork_index(uint32_t session) {
+    clear_artwork();
+    uint32_t fad, size;
+    if(!find_file(session, "ARTWORK.BIN", &fad, &size) || size < 16)
+        return;
+    uint8_t first[SECTOR_SIZE] __attribute__((aligned(32)));
+    if(gdemu_read_sectors(first, fad, 1) != ERR_OK)
+        return;
+    if(memcmp(first, "DPART001", 8) != 0)
+        return;
+    uint32_t count = read_le32(first + 8);
+    uint32_t entry_size = read_le32(first + 12);
+    if(entry_size != GDEMU_COVER_VQ_BYTES || count == 0 || count > MAX_ARTWORK_ENTRIES)
+        return;
+    size_t table_bytes = 16u + (size_t)count * 8u;
+    if(table_bytes > size)
+        return;
+
+    size_t sectors = (table_bytes + SECTOR_SIZE - 1u) / SECTOR_SIZE;
+    uint8_t *raw = malloc(sectors * SECTOR_SIZE);
+    if(!raw)
+        return;
+    memcpy(raw, first, SECTOR_SIZE);
+    bool ok = true;
+    for(size_t s = 1; s < sectors;) {
+        size_t rem = sectors - s;
+        size_t chunk = rem < 16 ? rem : 16;
+        if(gdemu_read_sectors(raw + s * SECTOR_SIZE, fad + (uint32_t)s, chunk) != ERR_OK) {
+            ok = false;
+            break;
+        }
+        s += chunk;
+    }
+    if(!ok) {
+        free(raw);
+        return;
+    }
+
+    struct artwork_index_entry *entries = malloc(count * sizeof(*entries));
+    if(!entries) {
+        free(raw);
+        return;
+    }
+    size_t valid = 0;
+    for(uint32_t i = 0; i < count; ++i) {
+        uint32_t game_idx = read_le32(raw + 16u + (size_t)i * 8u);
+        uint32_t data_off = read_le32(raw + 20u + (size_t)i * 8u);
+        if(game_idx >= catalog.game_count ||
+           data_off < table_bytes ||
+           data_off > size - GDEMU_COVER_VQ_BYTES)
+            continue;
+        if(valid > 0 && entries[valid - 1].game_index >= game_idx)
+            continue;
+        entries[valid].game_index = game_idx;
+        entries[valid].data_offset = data_off;
+        catalog.games[game_idx].has_cover = true;
+        ++valid;
+    }
+    free(raw);
+
+    if(valid == 0) {
+        free(entries);
+        return;
+    }
+    mutex_lock(&artwork_lock);
+    artwork_fad = fad;
+    artwork_size = size;
+    artwork_index = entries;
+    artwork_count = valid;
+    mutex_unlock(&artwork_lock);
+}
+
+bool gdemu_cached_cover_vq(size_t game_index, uint8_t out[GDEMU_COVER_VQ_BYTES]) {
+    if(!out || !available || game_index >= catalog.game_count)
+        return false;
+    mutex_lock(&artwork_lock);
+    for(size_t i = 0; i < COVER_CACHE_SLOTS; ++i) {
+        if(cover_cache[i].valid && cover_cache[i].game_index == game_index) {
+            cover_cache[i].stamp = ++cover_cache_clock;
+            memcpy(out, cover_cache[i].data, GDEMU_COVER_VQ_BYTES);
+            mutex_unlock(&artwork_lock);
+            return true;
+        }
+    }
+    mutex_unlock(&artwork_lock);
+    return false;
+}
+
+bool gdemu_read_cover_vq(size_t game_index, uint8_t out[GDEMU_COVER_VQ_BYTES]) {
+    if(!out || !available || game_index >= catalog.game_count)
+        return false;
+    mutex_lock(&artwork_lock);
+    if(!artwork_index || !artwork_count) {
+        mutex_unlock(&artwork_lock);
+        return false;
+    }
+    /* Check 8-entry LRU cache first. */
+    for(size_t i = 0; i < COVER_CACHE_SLOTS; ++i) {
+        if(cover_cache[i].valid && cover_cache[i].game_index == game_index) {
+            cover_cache[i].stamp = ++cover_cache_clock;
+            memcpy(out, cover_cache[i].data, GDEMU_COVER_VQ_BYTES);
+            mutex_unlock(&artwork_lock);
+            return true;
+        }
+    }
+    /* Binary search sorted artwork index. */
+    size_t lo = 0, hi = artwork_count;
+    uint32_t offset = 0;
+    bool found = false;
+    while(lo < hi) {
+        size_t mid = lo + (hi - lo) / 2;
+        if(artwork_index[mid].game_index == game_index) {
+            offset = artwork_index[mid].data_offset;
+            found = true;
+            break;
+        }
+        if(artwork_index[mid].game_index < game_index)
+            lo = mid + 1;
+        else
+            hi = mid;
+    }
+    if(!found || offset > artwork_size - GDEMU_COVER_VQ_BYTES) {
+        mutex_unlock(&artwork_lock);
+        return false;
+    }
+
+    uint32_t start_sec = offset / SECTOR_SIZE;
+    size_t intra = offset % SECTOR_SIZE;
+    uint32_t end_sec = (offset + GDEMU_COVER_VQ_BYTES - 1u) / SECTOR_SIZE;
+    size_t sec_count = (size_t)(end_sec - start_sec + 1u);
+    if(sec_count > 6) {
+        mutex_unlock(&artwork_lock);
+        return false;
+    }
+
+    static uint8_t sector_buf[6 * SECTOR_SIZE] __attribute__((aligned(32)));
+    if(gdemu_read_sectors(sector_buf, artwork_fad + start_sec, sec_count) != ERR_OK) {
+        mutex_unlock(&artwork_lock);
+        return false;
+    }
+
+    size_t victim = 0;
+    for(size_t i = 0; i < COVER_CACHE_SLOTS; ++i) {
+        if(!cover_cache[i].valid) {
+            victim = i;
+            break;
+        }
+        if(cover_cache[i].stamp < cover_cache[victim].stamp)
+            victim = i;
+    }
+    cover_cache[victim].valid = true;
+    cover_cache[victim].game_index = game_index;
+    cover_cache[victim].stamp = ++cover_cache_clock;
+    memcpy(cover_cache[victim].data, sector_buf + intra, GDEMU_COVER_VQ_BYTES);
+    memcpy(out, cover_cache[victim].data, GDEMU_COVER_VQ_BYTES);
+    mutex_unlock(&artwork_lock);
+    return true;
 }
 
 enum catalog_format { CATALOG_TOML, CATALOG_OPENMENU, CATALOG_GDMENU };
@@ -729,13 +1124,16 @@ done:
 }
 
 static bool read_session_catalog(uint32_t session) {
-    return read_catalog_file(session, "CATALOG.TOM", CATALOG_TOML) ||
-           read_catalog_file(session, "DREAMPILOT.TOML", CATALOG_TOML) ||
-           read_catalog_file(session, "DREAMPIL.TOM", CATALOG_TOML) ||
-           read_catalog_file(session, "VMUBRIDGE.TOML", CATALOG_TOML) ||
-           read_catalog_file(session, "VMUBRIDG.TOM", CATALOG_TOML) ||
-           read_catalog_file(session, "OPENMENU.INI", CATALOG_OPENMENU) ||
-           read_catalog_file(session, "LIST.INI", CATALOG_GDMENU);
+    bool ok = read_catalog_file(session, "CATALOG.TOM", CATALOG_TOML) ||
+              read_catalog_file(session, "DREAMPILOT.TOML", CATALOG_TOML) ||
+              read_catalog_file(session, "DREAMPIL.TOM", CATALOG_TOML) ||
+              read_catalog_file(session, "VMUBRIDGE.TOML", CATALOG_TOML) ||
+              read_catalog_file(session, "VMUBRIDG.TOM", CATALOG_TOML) ||
+              read_catalog_file(session, "OPENMENU.INI", CATALOG_OPENMENU) ||
+              read_catalog_file(session, "LIST.INI", CATALOG_GDMENU);
+    if(ok && native_catalog)
+        load_artwork_index(session);
+    return ok;
 }
 
 static bool read_catalog(void) {
@@ -784,6 +1182,20 @@ const struct gdemu_game *gdemu_games(size_t *count) {
 
 const char *gdemu_catalog_error(void) {
     return catalog_error;
+}
+
+const struct gdemu_game *gdemu_game_for_slot(uint16_t slot) {
+    for(size_t i = 0; i < catalog.game_count; ++i) {
+        size_t dc = gdemu_game_disc_count(&catalog.games[i]);
+        for(size_t d = 0; d < dc; ++d)
+            if(gdemu_game_disc_slot(&catalog.games[i], d) == slot)
+                return &catalog.games[i];
+    }
+    return NULL;
+}
+
+bool gdemu_has_slot(uint16_t slot) {
+    return gdemu_game_for_slot(slot) != NULL;
 }
 
 size_t gdemu_collection_count(void) {

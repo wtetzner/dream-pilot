@@ -4,6 +4,7 @@
 #include <arch/exec.h>
 #include <dc/cdrom.h>
 #include <dc/fs_dcload.h>
+#include <dc/video.h>
 #include <kos/cache.h>
 #include <kos/irq.h>
 #include <stdint.h>
@@ -158,7 +159,29 @@ static const char *read_scrambled_file(uint8_t *output, uint32_t fad, size_t siz
     return error;
 }
 
-const char *disc_boot_prepare(char *message, size_t message_size,
+static int ip_hex_nibble(uint8_t c) {
+    if(c >= '0' && c <= '9')
+        return c - '0';
+    if(c >= 'A' && c <= 'F')
+        return c - 'A' + 10;
+    if(c >= 'a' && c <= 'f')
+        return c - 'a' + 10;
+    return -1;
+}
+
+static bool ip_has_vga(const uint8_t ip[IP_SIZE]) {
+    /* Bit 4 of the 28-bit Peripherals mask (0x38..0x3E) is the LSB of nibble 0x3D. */
+    int nibble = ip_hex_nibble(ip[0x3d]);
+    return nibble >= 0 && (nibble & 1) != 0;
+}
+
+static void ip_enable_vga(uint8_t ip[IP_SIZE]) {
+    static const char hex[] = "0123456789ABCDEF";
+    int nibble = ip_hex_nibble(ip[0x3d]);
+    ip[0x3d] = (uint8_t)hex[(nibble >= 0 ? nibble : 0) | 1];
+}
+
+const char *disc_boot_prepare(bool force_vga, char *message, size_t message_size,
                               void (*progress)(const char *)) {
     disc_boot_cancel();
     /* Installing the IP.BIN header would overwrite a resident dcload. */
@@ -200,10 +223,16 @@ const char *disc_boot_prepare(char *message, size_t message_size,
     if(!length)
         return "The disc has no boot filename.";
 
+    /* If Force VGA is requested on a VGA cable for a disc whose IP.BIN omits
+       the VGA flag, bypass the retail BIOS (which reads IP.BIN from disc and
+       rejects VGA) and boot through our direct loader with an in-RAM patch. */
+    bool need_vga_patch = force_vga && vid_check_cable() == CT_VGA && !ip_has_vga(ip_bin);
+
     /* Let the BIOS initialize the selected disc and load its own executable
-       when the retail boot entry is available. The full boot also handles
-       Windows CE and other formats which need additional BIOS work. */
-    if(bios_reentry_available()) {
+       when the retail boot entry is available and no IP.BIN patch is needed.
+       The full boot also handles Windows CE and other formats which need
+       additional BIOS work. */
+    if(!need_vga_patch && bios_reentry_available()) {
         boot_via_bios = true;
         return NULL;
     }
@@ -212,7 +241,15 @@ const char *disc_boot_prepare(char *message, size_t message_size,
        sector must be loaded at a different address. Refuse that format
        until its handoff is implemented and verified. */
     if(type == CD_GDROM && (ip_bin[0x3e] == '1' || !strcmp(filename, "0WINCEOS.BIN")))
-        return "Windows CE GD-ROM boot is not supported yet.";
+        return need_vga_patch ?
+            "Force VGA is not supported for Windows CE GD-ROM discs yet." :
+            "Windows CE GD-ROM boot is not supported yet.";
+
+    if(need_vga_patch) {
+        if(progress)
+            progress("Patching IP.BIN for VGA output...");
+        ip_enable_vga(ip_bin);
+    }
 
     if(progress)
         progress("Locating Dreamcast boot file...");

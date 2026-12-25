@@ -1,8 +1,8 @@
 use crate::{
-    card::Card,
+    card::{self, Card},
     connection::{DiscoveredConsole, Endpoint},
     desktop::{self, DesktopGame},
-    system::{self, BiosLanguage, LocalDateTime, NetworkKind, SystemState},
+    system::{self, BiosLanguage, GamesLayout, LocalDateTime, NetworkKind, SystemState},
     timezone,
     vmu_icon::{self, VmuAppearance},
     vmu_ops::{
@@ -14,12 +14,13 @@ use crate::{
 use iced::{
     alignment, border, color,
     widget::{
-        button, checkbox, column, container, pick_list, row, scrollable, stack, text, text_input,
+        button, checkbox, column, container, pick_list, row, scrollable, text, text_input,
         tooltip, Button, Column, Row,
     },
     Color, Element, Font, Length, Shadow, Subscription, Task, Theme, Vector,
 };
 use std::path::PathBuf;
+use std::time::Instant;
 
 mod app_icon;
 mod console;
@@ -28,9 +29,9 @@ mod pixel_art;
 
 use console::{
     all_slots, animation_frame, endpoint_label, probe_console, same_console, slot_index,
-    ConnectDialog, ConsoleHealth, ConsoleId, ConsoleSession, ConsoleTab, GameFilter,
-    ManualTransport, PrefetchItem, ProbedConsole, TransferDialog, TransferTargetChoice, Upload,
-    VmuRightPane, VmuSubView,
+    ConnectDialog, ConsoleHealth, ConsoleId, ConsoleSession, ConsoleTab, ForceVgaChoice,
+    GameFilter, GameSort, ManualTransport, PrefetchItem, ProbedConsole, TransferDialog,
+    TransferTargetChoice, Upload, VmuRightPane, VmuSubView,
 };
 
 pub(super) fn run() -> Result<(), String> {
@@ -53,10 +54,11 @@ pub(super) fn run() -> Result<(), String> {
         .map_err(|error| error.to_string())
 }
 
-fn anim_tick_stream() -> impl iced::futures::Stream<Item = Message> {
-    let (mut tx, rx) = iced::futures::channel::mpsc::channel(2);
+fn anim_tick_stream(interval_ms: &u64) -> impl iced::futures::Stream<Item = Message> {
+    let sleep = std::time::Duration::from_millis((*interval_ms).max(33));
+    let (mut tx, rx) = iced::futures::channel::mpsc::channel(1);
     std::thread::spawn(move || loop {
-        std::thread::sleep(std::time::Duration::from_millis(33));
+        std::thread::sleep(sleep);
         if tx.try_send(Message::AnimTick).is_err() && tx.is_closed() {
             break;
         }
@@ -132,13 +134,123 @@ fn error_text(theme: &Theme) -> text::Style {
     }
 }
 
+const CARD_SORTS: [GameSort; 7] = [
+    GameSort::TitleAsc,
+    GameSort::TitleDesc,
+    GameSort::DateAsc,
+    GameSort::DateDesc,
+    GameSort::Region,
+    GameSort::NonVga,
+    GameSort::Vga,
+];
+
 fn filters<'a>(collections: impl Iterator<Item = &'a String>) -> Vec<GameFilter> {
     let mut names = collections.cloned().collect::<Vec<_>>();
     names.sort_by_key(|name| name.to_lowercase());
     names.dedup();
-    let mut options = vec![GameFilter::All, GameFilter::Favorites];
+    let mut options = vec![
+        GameFilter::All,
+        GameFilter::Favorites,
+        GameFilter::NonVga,
+        GameFilter::VgaSupported,
+        GameFilter::MultiDisc,
+        GameFilter::WinCe,
+    ];
     options.extend(names.into_iter().map(GameFilter::Collection));
     options
+}
+
+fn region_sort_rank(region: Option<&str>) -> u8 {
+    match region.map(str::trim) {
+        Some("U") => 0,
+        Some("J") => 1,
+        Some("E") => 2,
+        Some(r) if !r.is_empty() => 3,
+        _ => 4,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compare_game_meta(
+    sort: GameSort,
+    a_slot: u16,
+    a_title: &str,
+    a_date: Option<&str>,
+    a_region: Option<&str>,
+    a_vga: Option<bool>,
+    b_slot: u16,
+    b_title: &str,
+    b_date: Option<&str>,
+    b_region: Option<&str>,
+    b_vga: Option<bool>,
+) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    let title_ord = || {
+        a_title
+            .to_lowercase()
+            .cmp(&b_title.to_lowercase())
+            .then_with(|| a_slot.cmp(&b_slot))
+    };
+    match sort {
+        GameSort::Slot => a_slot.cmp(&b_slot),
+        GameSort::TitleAsc => title_ord(),
+        GameSort::TitleDesc => b_title
+            .to_lowercase()
+            .cmp(&a_title.to_lowercase())
+            .then_with(|| a_slot.cmp(&b_slot)),
+        GameSort::DateAsc => match (
+            a_date.filter(|s| !s.is_empty()),
+            b_date.filter(|s| !s.is_empty()),
+        ) {
+            (Some(da), Some(db)) => da.cmp(db).then_with(title_ord),
+            (Some(_), None) => Ordering::Less,
+            (None, Some(_)) => Ordering::Greater,
+            (None, None) => title_ord(),
+        },
+        GameSort::DateDesc => match (
+            a_date.filter(|s| !s.is_empty()),
+            b_date.filter(|s| !s.is_empty()),
+        ) {
+            (Some(da), Some(db)) => db.cmp(da).then_with(title_ord),
+            (Some(_), None) => Ordering::Less,
+            (None, Some(_)) => Ordering::Greater,
+            (None, None) => title_ord(),
+        },
+        GameSort::Region => region_sort_rank(a_region)
+            .cmp(&region_sort_rank(b_region))
+            .then_with(|| a_region.unwrap_or("").cmp(b_region.unwrap_or("")))
+            .then_with(title_ord),
+        GameSort::NonVga => {
+            let rank = |v: Option<bool>| match v {
+                Some(false) => 0u8,
+                None => 1,
+                Some(true) => 2,
+            };
+            rank(a_vga).cmp(&rank(b_vga)).then_with(title_ord)
+        }
+        GameSort::Vga => {
+            let rank = |v: Option<bool>| match v {
+                Some(true) => 0u8,
+                None => 1,
+                Some(false) => 2,
+            };
+            rank(a_vga).cmp(&rank(b_vga)).then_with(title_ord)
+        }
+    }
+}
+
+fn format_video_summary(vga: Option<bool>, wince: bool) -> Option<String> {
+    let base = match vga {
+        Some(true) => Some("VGA supported"),
+        Some(false) => Some("No VGA"),
+        None => None,
+    };
+    match (base, wince) {
+        (Some(b), true) => Some(format!("{b} · Windows CE")),
+        (Some(b), false) => Some(b.to_owned()),
+        (None, true) => Some("Windows CE".to_owned()),
+        (None, false) => None,
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -159,7 +271,11 @@ enum Confirmation {
     SaveCard,
     OpenCard,
     Close(iced::window::Id),
-    LaunchGame { id: ConsoleId, slot: u16 },
+    LaunchGame {
+        id: ConsoleId,
+        slot: u16,
+        vga_override: Option<bool>,
+    },
     FormatVmu { id: ConsoleId, slot: Slot },
     DeleteFiles {
         id: ConsoleId,
@@ -270,6 +386,11 @@ enum Outcome {
     OpenedCard(Card),
     ImportedCard(Card),
     SavedCard(Card),
+    CardCoversUpdated {
+        card: Card,
+        message: String,
+        changed: bool,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -404,10 +525,21 @@ enum Message {
 
     // Games tab
     RefreshGames,
+    SelectRemoteGame(usize),
+    SelectRemoteDisc(usize),
+    LoadRemoteCover(usize),
+    GameCoverFetched {
+        id: ConsoleId,
+        game_index: usize,
+        result: Result<PixelImage, String>,
+    },
     GameSearch(String),
     GameFilter(GameFilter),
+    GameSort(GameSort),
+    LaunchVgaOverride(ForceVgaChoice),
     GameSlotInput(String),
     RequestLaunchGame,
+    RequestLaunchSlot(u16),
 
     // System tab
     ConsoleNameInput(String),
@@ -429,6 +561,8 @@ enum Message {
     SetBiosLanguage(BiosLanguage),
     SetBiosAudio(bool),
     SetBiosAutostart(bool),
+    SetForceVga(bool),
+    SetGamesView(GamesLayout),
     RequestExitBios,
 
     // SD Card tab
@@ -439,7 +573,23 @@ enum Message {
     SelectCardGame(usize),
     CardSearch(String),
     CardFilter(GameFilter),
-    SortGames,
+    SortCardGames(GameSort),
+    ChangeCardForceVga(ForceVgaChoice),
+    GroupMultiDisc,
+    MergeGameWith(isize),
+    UngroupCardGame,
+    MoveCardDisc(usize, isize),
+    RemoveCardDisc(usize),
+    ChangeDiscLabel(usize, String),
+    ExtractDiscCovers,
+    ImportCoversBoxDat,
+    BoxDatChosen(Option<PathBuf>),
+    ImportCoversFolder,
+    CoverFolderChosen(Option<PathBuf>),
+    BrowseGameCover,
+    GameCoverChosen(Option<PathBuf>),
+    ExtractGameCover,
+    ClearGameCover,
     ChangeTitle(String),
     ChangeFavorite(bool),
     ChangeCollections(String),
@@ -464,6 +614,7 @@ struct App {
     rescan_manual: bool,
     rescan_found_any: bool,
     dialog: Option<Dialog>,
+    anim_epoch: Instant,
     anim_ticks: u64,
     vmu_shape_options: Vec<String>,
     vmu_preset_options: Vec<String>,
@@ -525,6 +676,7 @@ impl App {
             rescan_manual: false,
             rescan_found_any: false,
             dialog: None,
+            anim_epoch: Instant::now(),
             anim_ticks: 0,
             vmu_shape_options: vmu_icon::BIOS_ICON_NAMES
                 .iter()
@@ -554,36 +706,17 @@ impl App {
         let mut subs = vec![iced::window::close_requests().map(Message::CloseRequested)];
         #[cfg(target_os = "windows")]
         subs.push(iced::window::open_events().map(Message::WindowOpened));
-        let animate = match &self.dialog {
-            None => self
+        // Pause animations while a modal dialog is open so the software renderer
+        // never contends with pointer/click input, and pace ticks to the visible
+        // animation interval rather than waking unconditionally at 30 Hz.
+        if self.dialog.is_none() {
+            if let Some(min_speed) = self
                 .active_console()
-                .is_some_and(ConsoleSession::has_visible_animation),
-            Some(Dialog::Transfer(dlg)) => match &dlg.target {
-                TransferTargetChoice::Connected { id, .. } => self
-                    .console_by_id(*id)
-                    .is_some_and(|c| {
-                        c.slots.iter().any(|s| {
-                            s.game_icon
-                                .as_ref()
-                                .is_some_and(|g| g.frames.len() >= 2 && g.anim_speed > 0)
-                        })
-                    }),
-                TransferTargetChoice::Discovered(_) => dlg
-                    .probed_dest_slots
-                    .as_ref()
-                    .is_some_and(|slots| {
-                        slots.iter().any(|s| {
-                            s.game_icon
-                                .as_ref()
-                                .is_some_and(|g| g.frames.len() >= 2 && g.anim_speed > 0)
-                        })
-                    }),
-                TransferTargetChoice::Manual => false,
-            },
-            Some(Dialog::Connect(_)) => false,
-        };
-        if animate {
-            subs.push(Subscription::run(anim_tick_stream));
+                .and_then(ConsoleSession::min_visible_anim_speed)
+            {
+                let interval_ms = (u64::from(min_speed) * 33).clamp(66, 1000);
+                subs.push(Subscription::run_with(interval_ms, anim_tick_stream));
+            }
         }
         Subscription::batch(subs)
     }
@@ -663,6 +796,62 @@ impl App {
             .and_then(|i| self.card.as_ref()?.games.get(i))
             .map(|game| game.collections.join(", "))
             .unwrap_or_default();
+    }
+
+    fn fetch_remote_cover(&mut self, id: ConsoleId, game_index: usize, force: bool) -> Task<Message> {
+        let Some(console) = self.console_by_id_mut(id) else {
+            return Task::none();
+        };
+        if console.health != ConsoleHealth::Active {
+            return Task::none();
+        }
+        let Some(game) = console.games.get(game_index) else {
+            return Task::none();
+        };
+        if !game.has_cover || console.game_covers.contains_key(&game_index) {
+            return Task::none();
+        }
+        if console.game_cover_loading == Some(game_index) {
+            return Task::none();
+        }
+        if !force && (console.is_slow_link() || console.game_cover_failed.contains(&game_index)) {
+            return Task::none();
+        }
+        console.game_cover_loading = Some(game_index);
+        console.game_cover_failed.remove(&game_index);
+        let endpoint = console.endpoint.clone();
+        let (sender, receiver) = iced::futures::channel::oneshot::channel();
+        std::thread::spawn(move || {
+            let _ = sender.send(desktop::game_cover(&endpoint, game_index));
+        });
+        Task::perform(
+            async move {
+                let result = receiver
+                    .await
+                    .unwrap_or_else(|_| Err("Cover art request stopped.".into()));
+                Message::GameCoverFetched {
+                    id,
+                    game_index,
+                    result,
+                }
+            },
+            |m| m,
+        )
+    }
+
+    fn maybe_fetch_active_game_cover(&mut self) -> Task<Message> {
+        let Some(id) = self.active_console().map(|c| c.id) else {
+            return Task::none();
+        };
+        let target = self.console_by_id(id).and_then(|c| {
+            (c.tab == ConsoleTab::Games && c.health == ConsoleHealth::Active)
+                .then_some(c.selected_game)
+                .flatten()
+        });
+        match target {
+            Some(idx) => self.fetch_remote_cover(id, idx, false),
+            None => Task::none(),
+        }
     }
 
     fn browse_card(&mut self) -> Task<Message> {
@@ -815,11 +1004,12 @@ impl App {
             #[cfg(target_os = "windows")]
             Message::WindowOpened(id) => return app_icon::set_taskbar_icon(id).discard(),
             Message::AnimTick => {
-                self.anim_ticks = self.anim_ticks.wrapping_add(1);
+                self.anim_ticks = (self.anim_epoch.elapsed().as_millis() / 33) as u64;
             }
             Message::SelectWorkspace(workspace) => {
                 if self.ready() {
                     self.workspace = workspace;
+                    return Task::batch([self.pump_prefetch(), self.maybe_fetch_active_game_cover()]);
                 }
             }
             Message::SelectConsoleTab(tab) => {
@@ -830,6 +1020,7 @@ impl App {
                         tab
                     };
                 }
+                return Task::batch([self.pump_prefetch(), self.maybe_fetch_active_game_cover()]);
             }
             Message::RefreshConsole => {
                 let Some(console) = self.active_console_mut() else {
@@ -2155,6 +2346,58 @@ impl App {
                     desktop::games(&endpoint).map(|games| Outcome::Games { id, games })
                 });
             }
+            Message::SelectRemoteGame(index) => {
+                let Some(id) = self.active_console().map(|c| c.id) else {
+                    return Task::none();
+                };
+                if let Some(console) = self.console_by_id_mut(id) {
+                    if let Some(game) = console.games.get(index) {
+                        console.selected_game = Some(index);
+                        console.selected_disc = 0;
+                        console.launch_vga_override = None;
+                        console.game_slot_input = game.slot.to_string();
+                    }
+                }
+                return self.fetch_remote_cover(id, index, false);
+            }
+            Message::SelectRemoteDisc(disc_index) => {
+                if let Some(console) = self.active_console_mut() {
+                    if let Some(game) = console
+                        .selected_game
+                        .and_then(|idx| console.games.get(idx))
+                    {
+                        if let Some(disc) = game.discs.get(disc_index) {
+                            console.selected_disc = disc_index;
+                            console.game_slot_input = disc.slot.to_string();
+                        }
+                    }
+                }
+            }
+            Message::LoadRemoteCover(index) => {
+                if let Some(id) = self.active_console().map(|c| c.id) {
+                    return self.fetch_remote_cover(id, index, true);
+                }
+            }
+            Message::GameCoverFetched {
+                id,
+                game_index,
+                result,
+            } => {
+                if let Some(console) = self.console_by_id_mut(id) {
+                    if console.game_cover_loading == Some(game_index) {
+                        console.game_cover_loading = None;
+                    }
+                    match result {
+                        Ok(img) => {
+                            console.game_covers.insert(game_index, img);
+                            console.game_cover_failed.remove(&game_index);
+                        }
+                        Err(_) => {
+                            console.game_cover_failed.insert(game_index);
+                        }
+                    }
+                }
+            }
             Message::GameSearch(search) => {
                 if let Some(console) = self.active_console_mut() {
                     console.game_search = search;
@@ -2163,6 +2406,16 @@ impl App {
             Message::GameFilter(filter) => {
                 if let Some(console) = self.active_console_mut() {
                     console.game_filter = filter;
+                }
+            }
+            Message::GameSort(sort) => {
+                if let Some(console) = self.active_console_mut() {
+                    console.game_sort = sort;
+                }
+            }
+            Message::LaunchVgaOverride(choice) => {
+                if let Some(console) = self.active_console_mut() {
+                    console.launch_vga_override = choice.to_option();
                 }
             }
             Message::GameSlotInput(slot) => {
@@ -2181,9 +2434,21 @@ impl App {
                         self.confirm = Some(Confirmation::LaunchGame {
                             id: console.id,
                             slot,
+                            vga_override: None,
                         });
                     }
                     _ => self.status("Enter a GDEMU slot from 1 through 9999.", true),
+                }
+            }
+            Message::RequestLaunchSlot(slot) => {
+                if let Some(console) = self.active_console() {
+                    if (1..=9999).contains(&slot) {
+                        self.confirm = Some(Confirmation::LaunchGame {
+                            id: console.id,
+                            slot,
+                            vga_override: console.launch_vga_override,
+                        });
+                    }
                 }
             }
 
@@ -2513,6 +2778,46 @@ impl App {
                     })
                 });
             }
+            Message::SetForceVga(enabled) => {
+                if !self.ready() {
+                    return Task::none();
+                }
+                let Some(console) = self.active_console() else {
+                    return Task::none();
+                };
+                let id = console.id;
+                let mut endpoint = console.endpoint.clone();
+                return self.work("Saving Force VGA setting…", move || {
+                    let state = system::set_force_vga(&mut endpoint, enabled)?;
+                    Ok(Outcome::SystemUpdated {
+                        id,
+                        state,
+                        message: if enabled {
+                            "Force VGA enabled for non-VGA discs.".into()
+                        } else {
+                            "Force VGA disabled.".into()
+                        },
+                    })
+                });
+            }
+            Message::SetGamesView(layout) => {
+                if !self.ready() {
+                    return Task::none();
+                }
+                let Some(console) = self.active_console() else {
+                    return Task::none();
+                };
+                let id = console.id;
+                let mut endpoint = console.endpoint.clone();
+                return self.work("Saving default Dreamcast games view…", move || {
+                    let state = system::set_games_view(&mut endpoint, layout)?;
+                    Ok(Outcome::SystemUpdated {
+                        id,
+                        state,
+                        message: format!("Default Dreamcast games view set to {layout}."),
+                    })
+                });
+            }
             Message::RequestExitBios => {
                 if let Some(console) = self.active_console() {
                     self.confirm = Some(Confirmation::ExitBios(console.id));
@@ -2562,11 +2867,265 @@ impl App {
             Message::SelectCardGame(index) => self.select_card_game(Some(index)),
             Message::CardSearch(search) => self.card_search = search,
             Message::CardFilter(filter) => self.card_filter = filter,
-            Message::SortGames => {
+            Message::SortCardGames(sort) => {
+                if !self.ready() {
+                    return Task::none();
+                }
                 if let Some(card) = &mut self.card {
-                    card.games.sort_by_key(|game| game.title.to_lowercase());
-                    self.select_card_game(None);
+                    if card.games.len() > 1 {
+                        let selected_slot = self
+                            .card_game
+                            .and_then(|idx| card.games.get(idx))
+                            .map(|g| g.first_slot());
+                        card.games.sort_by(|a, b| {
+                            compare_game_meta(
+                                sort,
+                                a.first_slot(),
+                                &a.title,
+                                a.release_date.as_deref(),
+                                a.region.as_deref(),
+                                a.vga,
+                                b.first_slot(),
+                                &b.title,
+                                b.release_date.as_deref(),
+                                b.region.as_deref(),
+                                b.vga,
+                            )
+                        });
+                        let next = selected_slot.and_then(|slot| {
+                            card.games.iter().position(|g| g.first_slot() == slot)
+                        });
+                        self.select_card_game(next);
+                        self.dirty = true;
+                        self.status(
+                            format!("Reordered library ({sort}). Save the SD card to apply."),
+                            false,
+                        );
+                    }
+                }
+            }
+            Message::ChangeCardForceVga(choice) => {
+                if let Some(game) = self
+                    .card
+                    .as_mut()
+                    .and_then(|card| card.games.get_mut(self.card_game?))
+                {
+                    game.force_vga = choice.to_option();
                     self.dirty = true;
+                }
+            }
+            Message::GroupMultiDisc => {
+                if let Some(card) = &mut self.card {
+                    let count = card.auto_group_multidisc();
+                    if count > 0 {
+                        let next = (!card.games.is_empty()).then_some(0);
+                        self.select_card_game(next);
+                        self.dirty = true;
+                        self.status(
+                            format!("Grouped {count} multi-disc game(s). Save the SD card to apply."),
+                            false,
+                        );
+                    } else {
+                        self.status("No ungrouped multi-disc games found.", false);
+                    }
+                }
+            }
+            Message::MergeGameWith(delta) => {
+                if let (Some(card), Some(index)) = (&mut self.card, self.card_game) {
+                    if let Some(other) = index
+                        .checked_add_signed(delta)
+                        .filter(|&o| o < card.games.len())
+                    {
+                        match card.merge_games(index, other) {
+                            Ok(new_idx) => {
+                                self.select_card_game(Some(new_idx));
+                                self.dirty = true;
+                                self.status("Merged discs into one multi-disc game.", false);
+                            }
+                            Err(err) => self.status(err, true),
+                        }
+                    }
+                }
+            }
+            Message::UngroupCardGame => {
+                if let (Some(card), Some(index)) = (&mut self.card, self.card_game) {
+                    match card.ungroup_game(index) {
+                        Ok(count) if count > 1 => {
+                            self.select_card_game(Some(index));
+                            self.dirty = true;
+                            self.status(format!("Split into {count} separate entries."), false);
+                        }
+                        Ok(_) => {}
+                        Err(err) => self.status(err, true),
+                    }
+                }
+            }
+            Message::MoveCardDisc(disc_idx, delta) => {
+                if let (Some(card), Some(index)) = (&mut self.card, self.card_game) {
+                    if let Err(err) = card.move_disc(index, disc_idx, delta) {
+                        self.status(err, true);
+                    } else {
+                        self.dirty = true;
+                    }
+                }
+            }
+            Message::RemoveCardDisc(disc_idx) => {
+                if let (Some(card), Some(index)) = (&mut self.card, self.card_game) {
+                    match card.remove_disc(index, disc_idx) {
+                        Ok(removed_game) => {
+                            if removed_game {
+                                let next = (!card.games.is_empty())
+                                    .then(|| index.min(card.games.len() - 1));
+                                self.select_card_game(next);
+                            }
+                            self.dirty = true;
+                        }
+                        Err(err) => self.status(err, true),
+                    }
+                }
+            }
+            Message::ChangeDiscLabel(disc_idx, label) => {
+                if let (Some(card), Some(index)) = (&mut self.card, self.card_game) {
+                    card.set_disc_label(index, disc_idx, label);
+                    self.dirty = true;
+                }
+            }
+            Message::ExtractDiscCovers => {
+                if let Some(mut card) = self.card.clone() {
+                    return self.work("Extracting 0GDTEX.PVR covers from disc images…", move || {
+                        let count = card.extract_missing_covers_from_discs();
+                        let message = if count > 0 {
+                            format!("Extracted {count} cover(s) from disc images.")
+                        } else {
+                            "No additional 0GDTEX.PVR covers found on discs.".into()
+                        };
+                        Ok(Outcome::CardCoversUpdated {
+                            card,
+                            message,
+                            changed: count > 0,
+                        })
+                    });
+                }
+            }
+            Message::ImportCoversBoxDat => {
+                self.busy = Some("Choosing openMenu BOX.DAT / ICON.DAT…");
+                return Task::perform(
+                    async {
+                        rfd::AsyncFileDialog::new()
+                            .set_title("Choose openMenu BOX.DAT or ICON.DAT")
+                            .add_filter("openMenu artwork pack", &["dat", "DAT"])
+                            .pick_file()
+                            .await
+                            .map(|file| file.path().to_owned())
+                    },
+                    Message::BoxDatChosen,
+                );
+            }
+            Message::BoxDatChosen(path) => {
+                self.busy = None;
+                if let (Some(mut card), Some(path)) = (self.card.clone(), path) {
+                    return self.work("Importing covers from BOX.DAT…", move || {
+                        let count = card.import_covers_from_box_dat(&path)?;
+                        let message = if count > 0 {
+                            format!("Matched {count} cover(s) from {}.", path.display())
+                        } else {
+                            "No games matched product IDs in that BOX.DAT file.".into()
+                        };
+                        Ok(Outcome::CardCoversUpdated {
+                            card,
+                            message,
+                            changed: count > 0,
+                        })
+                    });
+                }
+            }
+            Message::ImportCoversFolder => {
+                self.busy = Some("Choosing cover art folder…");
+                return Task::perform(
+                    async {
+                        rfd::AsyncFileDialog::new()
+                            .set_title("Choose folder of cover art images")
+                            .pick_folder()
+                            .await
+                            .map(|dir| dir.path().to_owned())
+                    },
+                    Message::CoverFolderChosen,
+                );
+            }
+            Message::CoverFolderChosen(path) => {
+                self.busy = None;
+                if let (Some(mut card), Some(path)) = (self.card.clone(), path) {
+                    return self.work("Matching cover images from folder…", move || {
+                        let count = card.import_covers_from_folder(&path)?;
+                        let message = if count > 0 {
+                            format!("Matched {count} cover(s) from {}.", path.display())
+                        } else {
+                            "No cover files matched game product IDs or titles in that folder."
+                                .into()
+                        };
+                        Ok(Outcome::CardCoversUpdated {
+                            card,
+                            message,
+                            changed: count > 0,
+                        })
+                    });
+                }
+            }
+            Message::BrowseGameCover => {
+                if self.card_game.is_some() {
+                    self.busy = Some("Choosing game cover image…");
+                    return Task::perform(
+                        async {
+                            rfd::AsyncFileDialog::new()
+                                .set_title("Choose cover art image")
+                                .add_filter(
+                                    "Images",
+                                    &["png", "jpg", "jpeg", "gif", "bmp", "webp", "pvr"],
+                                )
+                                .pick_file()
+                                .await
+                                .map(|file| file.path().to_owned())
+                        },
+                        Message::GameCoverChosen,
+                    );
+                }
+            }
+            Message::GameCoverChosen(path) => {
+                self.busy = None;
+                if let (Some(card), Some(index), Some(path)) =
+                    (&mut self.card, self.card_game, path)
+                {
+                    match card.set_cover_from_file(index, &path) {
+                        Ok(()) => {
+                            self.dirty = true;
+                            self.status("Updated cover art for selected game.", false);
+                        }
+                        Err(err) => self.status(err, true),
+                    }
+                }
+            }
+            Message::ExtractGameCover => {
+                if let (Some(mut card), Some(index)) = (self.card.clone(), self.card_game) {
+                    return self.work("Extracting 0GDTEX.PVR from disc…", move || {
+                        let found = card.extract_cover_for_game(index)?;
+                        let message = if found {
+                            "Extracted cover art from disc image (0GDTEX.PVR).".into()
+                        } else {
+                            "No 0GDTEX.PVR texture found on this game's disc image(s).".into()
+                        };
+                        Ok(Outcome::CardCoversUpdated {
+                            card,
+                            message,
+                            changed: found,
+                        })
+                    });
+                }
+            }
+            Message::ClearGameCover => {
+                if let (Some(card), Some(index)) = (&mut self.card, self.card_game) {
+                    card.clear_cover(index);
+                    self.dirty = true;
+                    self.status("Removed cover art from selected game.", false);
                 }
             }
             Message::ChangeTitle(title) => {
@@ -2666,12 +3225,16 @@ impl App {
                 }
                 Some(Confirmation::OpenCard) => return self.browse_card(),
                 Some(Confirmation::Close(id)) => return iced::window::close(id),
-                Some(Confirmation::LaunchGame { id, slot }) => {
+                Some(Confirmation::LaunchGame {
+                    id,
+                    slot,
+                    vga_override,
+                }) => {
                     if let Some(console) = self.console_by_id_mut(id) {
                         console.cancel_prefetch();
                         let endpoint = console.endpoint.clone();
                         return self.work("Preparing the selected Dreamcast game…", move || {
-                            desktop::launch(&endpoint, slot)
+                            desktop::launch_with_vga(&endpoint, slot, vga_override)
                                 .map(|message| Outcome::Launched { id, slot, message })
                         });
                     }
@@ -2860,8 +3423,7 @@ impl App {
                             }
                             existing.apply_slots(probed.slots);
                             existing.reset_all_vmu_caches();
-                            existing.games = probed.games;
-                            existing.normalize_tab();
+                            existing.apply_games(probed.games);
                             let id = existing.id;
                             let label = existing.label();
                             self.workspace = Workspace::Console(id);
@@ -2893,8 +3455,7 @@ impl App {
                             }
                             console.apply_slots(probed.slots);
                             console.reset_all_vmu_caches();
-                            console.games = probed.games;
-                            console.normalize_tab();
+                            console.apply_games(probed.games);
                             let label = console.label();
                             self.status(format!("Refreshed {label}."), false);
                         }
@@ -3080,7 +3641,7 @@ impl App {
                         self.busy = None;
                         let count = games.len();
                         if let Some(console) = self.console_by_id_mut(id) {
-                            console.games = games;
+                            console.apply_games(games);
                             if !filters(console.games.iter().flat_map(|g| &g.collections))
                                 .contains(&console.game_filter)
                             {
@@ -3186,8 +3747,26 @@ impl App {
                             false,
                         );
                     }
+                    Ok(Outcome::CardCoversUpdated {
+                        card,
+                        message,
+                        changed,
+                    }) => {
+                        self.busy = None;
+                        let count = card.games.len();
+                        let next_sel = self
+                            .card_game
+                            .filter(|&i| i < count)
+                            .or_else(|| (count > 0).then_some(0));
+                        self.card = Some(card);
+                        self.select_card_game(next_sel);
+                        if changed {
+                            self.dirty = true;
+                        }
+                        self.status(message, false);
+                    }
                 }
-                return self.pump_prefetch();
+                return Task::batch([self.pump_prefetch(), self.maybe_fetch_active_game_cover()]);
             }
         }
         self.pump_prefetch()
@@ -3196,6 +3775,23 @@ impl App {
     // ==================== VIEWS ====================
 
     fn view(&self) -> Element<'_, Message> {
+        if let Some(dialog) = &self.dialog {
+            let modal = match dialog {
+                Dialog::Connect(dlg) => self.connect_dialog_view(dlg),
+                Dialog::Transfer(dlg) => self.transfer_dialog_view(dlg),
+            };
+            return container(modal)
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .center_x(Length::Fill)
+                .center_y(Length::Fill)
+                .padding(24)
+                .style(|theme| {
+                    container::Style::default().background(Appearance::for_theme(theme).background)
+                })
+                .into();
+        }
+
         let sidebar = self.sidebar();
         let content = match self.workspace {
             Workspace::Card => self.card_page(),
@@ -3236,7 +3832,7 @@ impl App {
         .spacing(10)
         .height(Length::Fill);
 
-        let main_view: Element<'_, Message> = row![
+        row![
             sidebar,
             container(body)
                 .padding(20)
@@ -3244,24 +3840,7 @@ impl App {
                 .height(Length::Fill),
         ]
         .height(Length::Fill)
-        .into();
-
-        if let Some(dialog) = &self.dialog {
-            let modal = match dialog {
-                Dialog::Connect(dlg) => self.connect_dialog_view(dlg),
-                Dialog::Transfer(dlg) => self.transfer_dialog_view(dlg),
-            };
-            let backdrop = container(modal)
-                .width(Length::Fill)
-                .height(Length::Fill)
-                .center_x(Length::Fill)
-                .center_y(Length::Fill)
-                .padding(24)
-                .style(|_| container::Style::default().background(Color::from_rgba(0.0, 0.0, 0.0, 0.55)));
-            stack![main_view, backdrop].into()
-        } else {
-            main_view
-        }
+        .into()
     }
 
     fn sidebar(&self) -> Element<'_, Message> {
@@ -3638,22 +4217,33 @@ impl App {
                 let eligible = slot_eligible(slot);
                 let is_selected = selected_slot == Some(slot);
 
-                let vmu_img = if dlg.probing_dest_slots {
-                    pixel_art::render_vmu_shell_empty(false)
+                let vmu_graphic = if dlg.probing_dest_slots {
+                    pixel_art::vmu_shell_empty_view(false, 1.0, 0.0, None, None)
                 } else if let Some(i) = info {
                     if i.presence == SlotPresence::Ready && i.readable {
-                        pixel_art::render_vmu_shell(&i.appearance, i.vmu_icon.as_ref(), false)
+                        pixel_art::vmu_shell_view(
+                            &i.appearance,
+                            i.vmu_icon.as_ref(),
+                            false,
+                            1.0,
+                            0.0,
+                            None,
+                            None,
+                        )
                     } else {
-                        pixel_art::render_vmu_shell_empty(
+                        pixel_art::vmu_shell_empty_view(
                             i.presence == SlotPresence::Ready && !i.readable,
+                            1.0,
+                            0.0,
+                            None,
+                            None,
                         )
                     }
                 } else if known_slots {
-                    pixel_art::render_vmu_shell_empty(false)
+                    pixel_art::vmu_shell_empty_view(false, 1.0, 0.0, None, None)
                 } else {
-                    pixel_art::render_vmu_shell(&default_app, None, false)
+                    pixel_art::vmu_shell_view(&default_app, None, false, 1.0, 0.0, None, None)
                 };
-                let vmu_graphic = pixel_art::view(vmu_img, 1.0, 0.0, None, None);
 
                 let unreadable =
                     info.is_some_and(|i| i.presence == SlotPresence::Ready && !i.readable);
@@ -3727,21 +4317,17 @@ impl App {
                 let mut tile_row = row![vmu_graphic, info_col]
                     .spacing(10)
                     .align_y(alignment::Vertical::Center);
-                if let Some(game_art) = info.and_then(|i| i.game_icon.as_ref()) {
-                    let frame_idx = animation_frame(
-                        self.anim_ticks,
-                        game_art.frames.len(),
-                        game_art.anim_speed,
-                    );
-                    if let Some(frame) = game_art.frames.get(frame_idx) {
-                        tile_row = tile_row.push(pixel_art::view(
-                            frame.clone(),
-                            1.0,
-                            2.0,
-                            Some(Color::from_rgb8(24, 32, 46)),
-                            Some(Color::from_rgb8(72, 92, 120)),
-                        ));
-                    }
+                if let Some(frame) = info
+                    .and_then(|i| i.game_icon.as_ref())
+                    .and_then(|art| art.frames.first())
+                {
+                    tile_row = tile_row.push(pixel_art::view(
+                        frame.clone(),
+                        1.0,
+                        2.0,
+                        Some(Color::from_rgb8(24, 32, 46)),
+                        Some(Color::from_rgb8(72, 92, 120)),
+                    ));
                 }
 
                 let tile = button(tile_row)
@@ -3994,40 +4580,116 @@ impl App {
     fn console_games_tab<'a>(&'a self, console: &'a ConsoleSession) -> Element<'a, Message> {
         let ready = self.ready();
         let query = console.game_search.to_lowercase();
+        let mut indices: Vec<usize> = console
+            .games
+            .iter()
+            .enumerate()
+            .filter_map(|(index, game)| {
+                if !console.game_filter.matches_meta(
+                    game.favorite,
+                    game.vga,
+                    game.wince,
+                    game.is_multidisc(),
+                    &game.collections,
+                ) {
+                    return None;
+                }
+                if !query.is_empty()
+                    && !game.title.to_lowercase().contains(&query)
+                    && !game
+                        .product_id
+                        .as_deref()
+                        .is_some_and(|p| p.to_lowercase().contains(&query))
+                    && !game
+                        .maker
+                        .as_deref()
+                        .is_some_and(|m| m.to_lowercase().contains(&query))
+                    && !game
+                        .release_date
+                        .as_deref()
+                        .is_some_and(|d| d.to_lowercase().contains(&query))
+                    && !game
+                        .version
+                        .as_deref()
+                        .is_some_and(|v| v.to_lowercase().contains(&query))
+                    && !game
+                        .discs
+                        .iter()
+                        .any(|d| d.slot.to_string().contains(&query))
+                    && !game
+                        .collections
+                        .iter()
+                        .any(|c| c.to_lowercase().contains(&query))
+                {
+                    return None;
+                }
+                Some(index)
+            })
+            .collect();
+        indices.sort_by(|&ia, &ib| {
+            let a = &console.games[ia];
+            let b = &console.games[ib];
+            compare_game_meta(
+                console.game_sort,
+                a.slot,
+                &a.title,
+                a.release_date.as_deref(),
+                a.region.as_deref(),
+                a.vga,
+                b.slot,
+                &b.title,
+                b.release_date.as_deref(),
+                b.region.as_deref(),
+                b.vga,
+            )
+        });
+
+        let visible = indices.len();
         let mut games = Column::new().spacing(3);
-        let mut visible = 0;
-        for game in &console.games {
-            if !console.game_filter.matches(game.favorite, &game.collections) {
-                continue;
-            }
-            if !query.is_empty()
-                && !game.title.to_lowercase().contains(&query)
-                && !game.slot.to_string().contains(&query)
-                && !game
-                    .collections
-                    .iter()
-                    .any(|c| c.to_lowercase().contains(&query))
-            {
-                continue;
-            }
-            visible += 1;
-            let selected = console.game_slot_input.parse::<u16>().ok() == Some(game.slot);
+        for index in indices {
+            let game = &console.games[index];
+            let selected = console.selected_game == Some(index);
             let mut label = column![text(&game.title).size(15)]
-                .spacing(3)
+                .spacing(2)
                 .width(Length::Fill);
+            let mut meta_parts = Vec::new();
+            if game.is_multidisc() {
+                meta_parts.push(format!("{} discs", game.discs.len()));
+            }
+            if let Some(region) = &game.region {
+                meta_parts.push(region.clone());
+            }
+            if let Some(year) = game
+                .release_date
+                .as_deref()
+                .and_then(|d| d.get(..4))
+                .filter(|y| y.bytes().all(|b| b.is_ascii_digit()))
+            {
+                meta_parts.push(year.to_owned());
+            }
+            if game.vga == Some(false) {
+                meta_parts.push("No VGA".to_owned());
+            }
+            if game.wince {
+                meta_parts.push("WinCE".to_owned());
+            }
             if !game.collections.is_empty() {
-                label = label.push(text(game.collections.join("  ·  ")).size(12).style(muted_text));
+                meta_parts.push(game.collections.join(" · "));
+            }
+            if !meta_parts.is_empty() {
+                label = label.push(text(meta_parts.join("  ·  ")).size(12).style(muted_text));
             }
             games = games.push(
                 button(
                     row![
-                        text(format!("{:02}", game.slot)).size(13).width(52),
+                        text(game.slot_range_label()).size(12).width(58),
                         label,
                         text(if game.favorite { "★" } else { "" }).size(14).width(18),
                     ]
+                    .spacing(6)
                     .align_y(alignment::Vertical::Center),
                 )
-                .on_press_maybe(ready.then(|| Message::GameSlotInput(game.slot.to_string())))
+                .on_press_maybe(ready.then_some(Message::SelectRemoteGame(index)))
                 .style(if selected {
                     button::primary
                 } else {
@@ -4048,41 +4710,273 @@ impl App {
             games = games.push(text(empty_msg).size(14).style(muted_text));
         }
 
-        panel(
+        let count_label = format!("{visible} of {}", console.games.len());
+        let left = panel(
             column![
                 row![
-                    text_input("Search titles, slots, or collections", &console.game_search)
-                        .on_input(Message::GameSearch)
-                        .width(Length::Fill),
+                    text_input(
+                        "Search titles, makers, dates, serials, slots, or collections",
+                        &console.game_search
+                    )
+                    .on_input(Message::GameSearch)
+                    .width(Length::Fill),
+                    control("Refresh", Message::RefreshGames, ready).style(button::secondary),
+                ]
+                .spacing(8),
+                row![
                     pick_list(
                         filters(console.games.iter().flat_map(|g| &g.collections)),
                         Some(console.game_filter.clone()),
                         Message::GameFilter,
                     )
                     .width(150),
-                    control("Refresh games", Message::RefreshGames, ready)
-                        .style(button::secondary),
+                    pick_list(
+                        &GameSort::ALL[..],
+                        Some(console.game_sort),
+                        Message::GameSort,
+                    )
+                    .width(178),
+                    iced::widget::space::horizontal().width(Length::Fill),
+                    text(count_label).size(12).style(muted_text),
                 ]
-                .spacing(10),
+                .spacing(8)
+                .align_y(alignment::Vertical::Center),
                 scrollable(games).height(Length::Fill),
                 row![
-                    text("GDEMU slot").size(14),
+                    text("Launch slot").size(13).style(muted_text),
                     text_input("01–9999", &console.game_slot_input)
                         .on_input(Message::GameSlotInput)
-                        .width(96),
+                        .width(86),
                     iced::widget::space::horizontal().width(Length::Fill),
                     control(
-                        "Launch game",
+                        "Launch slot",
                         Message::RequestLaunchGame,
                         ready && !console.game_slot_input.is_empty(),
-                    ),
+                    )
+                    .style(button::secondary),
                 ]
-                .spacing(10)
+                .spacing(8)
                 .align_y(alignment::Vertical::Center),
             ]
             .spacing(10)
             .height(Length::Fill),
         )
+        .width(Length::Fill)
+        .height(Length::Fill);
+
+        let right = panel(self.console_game_details(console))
+            .width(282)
+            .height(Length::Fill);
+
+        row![left, right]
+            .spacing(12)
+            .height(Length::Fill)
+            .into()
+    }
+
+    fn console_game_details<'a>(&'a self, console: &'a ConsoleSession) -> Element<'a, Message> {
+        let ready = self.ready();
+        let Some(index) = console.selected_game else {
+            return text("Select a game to view details and launch.")
+                .size(14)
+                .style(muted_text)
+                .into();
+        };
+        let Some(game) = console.games.get(index) else {
+            return text("Select a game to view details and launch.")
+                .size(14)
+                .style(muted_text)
+                .into();
+        };
+
+        let mut col: Column<'a, Message> = Column::new().spacing(9);
+
+        if let Some(cover) = console.game_covers.get(&index) {
+            col = col.push(
+                container(pixel_art::cover_view(
+                    cover,
+                    2.0,
+                    Some(Color::from_rgb(0.28, 0.33, 0.42)),
+                    Some(Color::from_rgb(0.12, 0.15, 0.21)),
+                ))
+                .width(Length::Fill)
+                .center_x(Length::Fill),
+            );
+        } else if console.game_cover_loading == Some(index) {
+            col = col.push(
+                text("Loading cover art…")
+                    .size(12)
+                    .style(muted_text),
+            );
+        } else if game.has_cover {
+            col = col.push(
+                control("Load cover art", Message::LoadRemoteCover(index), ready)
+                    .style(button::secondary)
+                    .width(Length::Fill),
+            );
+        }
+
+        col = col.push(text(&game.title).size(17));
+
+        let mut meta = Vec::new();
+        if game.is_multidisc() {
+            meta.push(format!(
+                "Slots {} ({} discs)",
+                game.slot_range_label(),
+                game.discs.len()
+            ));
+        } else {
+            meta.push(format!("Slot {:02}", game.slot));
+        }
+        if let Some(region) = &game.region {
+            meta.push(format!("Region {region}"));
+        }
+        if let Some(pid) = &game.product_id {
+            meta.push(pid.clone());
+        }
+        col = col.push(text(meta.join(" · ")).size(12).style(muted_text));
+
+        let mut release_bits = Vec::new();
+        if let Some(date) = &game.release_date {
+            release_bits.push(date.clone());
+        }
+        if let Some(version) = &game.version {
+            release_bits.push(version.clone());
+        }
+        if !release_bits.is_empty() {
+            col = col.push(text(release_bits.join(" · ")).size(12).style(muted_text));
+        }
+        if let Some(maker) = &game.maker {
+            col = col.push(text(format!("Maker: {maker}")).size(12).style(muted_text));
+        }
+        if let Some(video) = format_video_summary(game.vga, game.wince) {
+            let style = if game.vga == Some(false) {
+                warning_text
+            } else {
+                muted_text
+            };
+            col = col.push(text(format!("Video: {video}")).size(12).style(style));
+        }
+        if let Some(mask) = game.peripherals {
+            let names = card::peripheral_names(mask);
+            if !names.is_empty() {
+                col = col.push(
+                    text(format!("Peripherals: {}", names.join(", ")))
+                        .size(12)
+                        .style(muted_text),
+                );
+            }
+        }
+        if let Some(force) = game.force_vga {
+            col = col.push(
+                text(format!(
+                    "Catalog Force VGA: {}",
+                    if force { "Force on" } else { "Never force" }
+                ))
+                .size(12)
+                .style(muted_text),
+            );
+        }
+
+        if game.favorite {
+            col = col.push(text("★ Favorite").size(12).style(warning_text));
+        }
+        if !game.collections.is_empty() {
+            col = col.push(
+                text(format!("Collections: {}", game.collections.join(", ")))
+                    .size(12)
+                    .style(muted_text),
+            );
+        }
+
+        let active_disc_idx = console.selected_disc.min(game.discs.len().saturating_sub(1));
+        let active_disc = game.discs.get(active_disc_idx);
+        let launch_slot = active_disc.map_or(game.slot, |d| d.slot);
+
+        if game.is_multidisc() {
+            col = col.push(text("Select disc").size(13));
+            let mut disc_list = Column::new().spacing(4);
+            for (di, disc) in game.discs.iter().enumerate() {
+                let is_sel = di == active_disc_idx;
+                let lbl = if disc.label.trim().is_empty() {
+                    format!("Disc {}", disc.disc)
+                } else {
+                    disc.label.clone()
+                };
+                disc_list = disc_list.push(
+                    button(
+                        row![
+                            text(lbl).size(13).width(Length::Fill),
+                            text(format!("Slot {:02}", disc.slot)).size(12).style(muted_text),
+                        ]
+                        .align_y(alignment::Vertical::Center),
+                    )
+                    .on_press_maybe(ready.then_some(Message::SelectRemoteDisc(di)))
+                    .style(if is_sel {
+                        button::primary
+                    } else {
+                        button::secondary
+                    })
+                    .padding([6, 8])
+                    .width(Length::Fill),
+                );
+            }
+            col = col.push(disc_list);
+        }
+
+        col = col.push(text("Force VGA (this launch)").size(12).style(muted_text));
+        col = col.push(
+            pick_list(
+                &ForceVgaChoice::ALL[..],
+                Some(ForceVgaChoice::from_option(console.launch_vga_override)),
+                Message::LaunchVgaOverride,
+            )
+            .width(Length::Fill),
+        );
+        if game.wince {
+            col = col.push(
+                text("Windows CE discs cannot be VGA-patched.")
+                    .size(11)
+                    .style(muted_text),
+            );
+        } else if game.vga == Some(false) || console.launch_vga_override.is_some() {
+            let console_default = console.system.as_ref().and_then(|s| s.force_vga).unwrap_or(false);
+            let effective = console
+                .launch_vga_override
+                .or(game.force_vga)
+                .unwrap_or(console_default);
+            let vga_cable = console.system.as_ref().and_then(|s| s.vga_cable);
+            let note = if effective && vga_cable == Some(false) {
+                "Effective: On (non-VGA cable attached; won't patch)"
+            } else if effective {
+                "Effective: On (will patch IP.BIN over VGA cable)"
+            } else {
+                "Effective: Off"
+            };
+            col = col.push(text(note).size(11).style(muted_text));
+        }
+
+        let launch_label = if game.is_multidisc() {
+            let lbl = active_disc
+                .map(|d| {
+                    if d.label.trim().is_empty() {
+                        format!("Disc {}", d.disc)
+                    } else {
+                        d.label.clone()
+                    }
+                })
+                .unwrap_or_else(|| "Disc 1".into());
+            format!("Launch {lbl} (slot {launch_slot:02})")
+        } else {
+            format!("Launch game (slot {launch_slot:02})")
+        };
+
+        column![
+            scrollable(col).height(Length::Fill),
+            control(launch_label, Message::RequestLaunchSlot(launch_slot), ready)
+                .width(Length::Fill),
+        ]
+        .spacing(10)
         .height(Length::Fill)
         .into()
     }
@@ -4165,8 +5059,10 @@ impl App {
 
         let vmu_graphic: Element<'a, Message> = if info.presence == SlotPresence::Ready && info.readable
         {
-            pixel_art::view(
-                pixel_art::render_vmu_shell(&info.appearance, info.vmu_icon.as_ref(), false),
+            pixel_art::vmu_shell_view(
+                &info.appearance,
+                info.vmu_icon.as_ref(),
+                false,
                 1.5,
                 0.0,
                 None,
@@ -4174,13 +5070,7 @@ impl App {
             )
         } else {
             let warning = info.presence == SlotPresence::Ready && !info.readable;
-            pixel_art::view(
-                pixel_art::render_vmu_shell_empty(warning),
-                1.5,
-                0.0,
-                None,
-                None,
-            )
+            pixel_art::vmu_shell_empty_view(warning, 1.5, 0.0, None, None)
         };
 
         let status_line = match info.presence {
@@ -4826,8 +5716,10 @@ impl App {
                 .map(VmuIconArt::Mono)
         };
 
-        let preview_widget: Element<'a, Message> = pixel_art::view(
-            pixel_art::render_vmu_shell(&app, preview_icon.as_ref(), true),
+        let preview_widget: Element<'a, Message> = pixel_art::vmu_shell_view(
+            &app,
+            preview_icon.as_ref(),
+            true,
             2.0,
             1.0,
             Some(Color::from_rgb8(38, 46, 60)),
@@ -5352,6 +6244,82 @@ impl App {
             .spacing(10),
         );
 
+        let force_vga = sys.and_then(|s| s.force_vga);
+        let games_view = sys.and_then(|s| s.games_view);
+        let vga_cable_label = match sys.and_then(|s| s.vga_cable) {
+            Some(true) => "VGA cable detected",
+            Some(false) => "Non-VGA cable (Composite / RGB / S-Video)",
+            None => "Unknown (older receiver)",
+        };
+        let display_panel = panel(
+            column![
+                text("Display & GDEMU").size(16),
+                row![
+                    text("AV cable").size(14).width(140),
+                    text(vga_cable_label).size(14).style(muted_text),
+                ]
+                .spacing(8)
+                .align_y(alignment::Vertical::Center),
+                row![
+                    text("Force VGA").size(14).width(140),
+                    text(match force_vga {
+                        Some(true) => "On (non-VGA discs)",
+                        Some(false) => "Off",
+                        None => "Unavailable (older receiver)",
+                    })
+                    .size(14)
+                    .style(muted_text)
+                    .width(Length::Fill),
+                    control(
+                        "On",
+                        Message::SetForceVga(true),
+                        ready && force_vga.is_some_and(|v| !v),
+                    )
+                    .style(if force_vga == Some(true) {
+                        button::primary
+                    } else {
+                        button::secondary
+                    }),
+                    control(
+                        "Off",
+                        Message::SetForceVga(false),
+                        ready && force_vga == Some(true),
+                    )
+                    .style(if force_vga == Some(false) {
+                        button::primary
+                    } else {
+                        button::secondary
+                    }),
+                ]
+                .spacing(8)
+                .align_y(alignment::Vertical::Center),
+                row![
+                    text("Default games view").size(14).width(140),
+                    pick_list(
+                        &GamesLayout::ALL[..],
+                        games_view,
+                        Message::SetGamesView,
+                    )
+                    .placeholder(if has_syst {
+                        "Older receiver"
+                    } else {
+                        "Unavailable"
+                    })
+                    .width(160),
+                    text("Default Dreamcast Games tab layout (press Start on controller to switch temporarily).")
+                        .size(12)
+                        .style(muted_text)
+                        .width(Length::Fill),
+                ]
+                .spacing(8)
+                .align_y(alignment::Vertical::Center),
+                text("Force VGA patches IP.BIN in RAM when launching non-VGA discs over a VGA cable (not supported on Windows CE discs).")
+                    .size(12)
+                    .style(muted_text),
+            ]
+            .spacing(10),
+        );
+
         let mut zones = Column::new().spacing(2);
         let valid_offset = timezone::parse_offset(&console.timezone_offset).is_ok();
         let mut visible = 0;
@@ -5417,7 +6385,7 @@ impl App {
         .height(Length::Fixed(240.0));
 
         scrollable(
-            column![identity_panel, clock_panel, bios_panel, tz_panel].spacing(10),
+            column![identity_panel, clock_panel, bios_panel, display_panel, tz_panel].spacing(10),
         )
         .height(Length::Fill)
         .into()
@@ -5440,48 +6408,116 @@ impl App {
         let query = self.card_search.to_lowercase();
         let mut games = Column::new().spacing(3);
         let mut visible = 0;
+        let has_any_cover = card.games.iter().any(|g| g.cover.is_some());
         for (index, game) in card.games.iter().enumerate() {
-            if !self.card_filter.matches(game.favorite, &game.collections) {
+            if !self.card_filter.matches_meta(
+                game.favorite,
+                game.vga,
+                game.wince,
+                game.is_multidisc(),
+                &game.collections,
+            ) {
                 continue;
             }
+            let (s0, s1) = card.slot_range(index);
             if !query.is_empty()
                 && !game.title.to_lowercase().contains(&query)
+                && !game
+                    .product_id
+                    .as_deref()
+                    .is_some_and(|p| p.to_lowercase().contains(&query))
+                && !game
+                    .maker
+                    .as_deref()
+                    .is_some_and(|m| m.to_lowercase().contains(&query))
+                && !game
+                    .release_date
+                    .as_deref()
+                    .is_some_and(|d| d.to_lowercase().contains(&query))
+                && !game
+                    .version
+                    .as_deref()
+                    .is_some_and(|v| v.to_lowercase().contains(&query))
                 && !game
                     .collections
                     .iter()
                     .any(|collection| collection.to_lowercase().contains(&query))
-                && !(index + 2).to_string().contains(&query)
+                && !(s0..=s1).any(|s| s.to_string().contains(&query))
             {
                 continue;
             }
             visible += 1;
             let selected = self.card_game == Some(index);
+            let slot_text = if s0 == s1 {
+                format!("{s0:02}")
+            } else {
+                format!("{s0:02}–{s1:02}")
+            };
             let mut label = column![text(&game.title).size(15)]
-                .spacing(3)
+                .spacing(2)
                 .width(Length::Fill);
-            if !game.collections.is_empty() {
-                label = label.push(text(game.collections.join("  ·  ")).size(12));
+            let mut meta = Vec::new();
+            if game.is_multidisc() {
+                meta.push(format!("{} discs", game.discs.len()));
             }
-            games = games.push(
-                button(
-                    row![
-                        text(format!("{:02}", index + 2)).size(12).width(35),
-                        label,
-                        text(if game.favorite { "★" } else { "" })
-                            .size(14)
-                            .width(18),
-                    ]
-                    .spacing(6)
-                    .align_y(alignment::Vertical::Center),
-                )
-                .on_press_maybe(ready.then_some(Message::SelectCardGame(index)))
-                .style(if selected {
-                    button::primary
+            if let Some(region) = &game.region {
+                meta.push(region.clone());
+            }
+            if let Some(year) = game
+                .release_date
+                .as_deref()
+                .and_then(|d| d.get(..4))
+                .filter(|y| y.bytes().all(|b| b.is_ascii_digit()))
+            {
+                meta.push(year.to_owned());
+            }
+            if game.vga == Some(false) {
+                meta.push("No VGA".to_owned());
+            }
+            if game.wince {
+                meta.push("WinCE".to_owned());
+            }
+            if let Some(pid) = &game.product_id {
+                meta.push(pid.clone());
+            }
+            if !game.collections.is_empty() {
+                meta.push(game.collections.join(" · "));
+            }
+            if !meta.is_empty() {
+                label = label.push(text(meta.join("  ·  ")).size(12).style(muted_text));
+            }
+            let mut row_items = row![text(slot_text).size(12).width(52)]
+                .spacing(6)
+                .align_y(alignment::Vertical::Center);
+            if has_any_cover {
+                let thumb: Element<'_, Message> = if let Some(cover) = &game.cover {
+                    pixel_art::view(
+                        cover.thumb.clone(),
+                        1.0,
+                        0.0,
+                        Some(Color::from_rgb(0.28, 0.33, 0.42)),
+                        None,
+                    )
                 } else {
-                    button::text
-                })
-                .width(Length::Fill)
-                .padding([8, 7]),
+                    iced::widget::space::horizontal().width(28).into()
+                };
+                row_items = row_items.push(thumb);
+            }
+            row_items = row_items.push(label).push(
+                text(if game.favorite { "★" } else { "" })
+                    .size(14)
+                    .width(18),
+            );
+            games = games.push(
+                button(row_items)
+                    .on_press_maybe(ready.then_some(Message::SelectCardGame(index)))
+                    .style(if selected {
+                        button::primary
+                    } else {
+                        button::text
+                    })
+                    .width(Length::Fill)
+                    .padding([7, 7]),
             );
         }
         if visible == 0 {
@@ -5495,12 +6531,21 @@ impl App {
                 .style(muted_text),
             );
         }
+        let total_slots = card.total_slots();
+        let count_label = if total_slots != card.games.len() {
+            format!("{visible} of {} ({total_slots} discs)", card.games.len())
+        } else {
+            format!("{visible} of {}", card.games.len())
+        };
         let library = panel(
             column![
                 row![
-                    text_input("Search titles or collections", &self.card_search)
-                        .on_input(Message::CardSearch)
-                        .width(Length::Fill),
+                    text_input(
+                        "Search titles, makers, dates, serials, slots, or collections",
+                        &self.card_search
+                    )
+                    .on_input(Message::CardSearch)
+                    .width(Length::Fill),
                     control("Add images…", Message::ImportGames, ready).style(button::secondary),
                 ]
                 .spacing(8),
@@ -5510,27 +6555,60 @@ impl App {
                         Some(self.card_filter.clone()),
                         Message::CardFilter
                     )
-                    .width(140),
+                    .width(142),
+                    pick_list(
+                        if ready && card.games.len() > 1 {
+                            &CARD_SORTS[..]
+                        } else {
+                            &[]
+                        },
+                        None::<GameSort>,
+                        Message::SortCardGames,
+                    )
+                    .placeholder("Sort card…")
+                    .width(132),
                     control(
-                        "Sort A–Z",
-                        Message::SortGames,
+                        "Group multi-disc",
+                        Message::GroupMultiDisc,
                         ready && card.games.len() > 1
                     )
                     .style(button::secondary),
                     iced::widget::space::horizontal().width(Length::Fill),
-                    text(format!("{visible} of {}", card.games.len()))
-                        .size(12)
-                        .style(muted_text),
+                    text(count_label).size(12).style(muted_text),
                 ]
+                .spacing(6)
+                .align_y(alignment::Vertical::Center),
+                row![
+                    text("Covers:").size(12).style(muted_text),
+                    control(
+                        "From discs",
+                        Message::ExtractDiscCovers,
+                        ready && !card.games.is_empty()
+                    )
+                    .style(button::secondary),
+                    control(
+                        "BOX.DAT…",
+                        Message::ImportCoversBoxDat,
+                        ready && !card.games.is_empty()
+                    )
+                    .style(button::secondary),
+                    control(
+                        "Folder…",
+                        Message::ImportCoversFolder,
+                        ready && !card.games.is_empty()
+                    )
+                    .style(button::secondary),
+                ]
+                .spacing(6)
                 .align_y(alignment::Vertical::Center),
                 scrollable(games).height(Length::Fill),
             ]
             .height(Length::Fill)
-            .spacing(10),
+            .spacing(8),
         )
         .width(Length::Fill);
         let inspector = panel(self.card_inspector(card))
-            .width(260)
+            .width(305)
             .height(Length::Fill);
         let footer = panel(
             row![
@@ -5599,28 +6677,181 @@ impl App {
         let Some(game) = card.games.get(index) else {
             return text("Select a game to edit its details.").size(14).into();
         };
-        column![
-            text("Game details").size(18),
-            text(if game.slot as usize != index + 2 {
-                format!("Slot {:02} (was {:02})", index + 2, game.slot)
+        let (s0, s1) = card.slot_range(index);
+        let slot_summary = if s0 == s1 {
+            let orig = game.first_slot();
+            if orig != s0 {
+                format!("Slot {s0:02} (was {orig:02})")
             } else {
-                format!("Slot {:02}", index + 2)
-            })
-            .size(12)
-            .style(muted_text),
-            text("Title").size(13),
-            text_input("Game title", &game.title).on_input(Message::ChangeTitle),
-            checkbox(game.favorite)
-                .label("Favorite")
-                .on_toggle(Message::ChangeFavorite),
-            text("Collections").size(13),
-            text_input("Racing, Multiplayer", &self.collections_input)
-                .on_input(Message::ChangeCollections),
-            text("Separate collection names with commas.")
-                .size(12)
-                .style(muted_text),
-            iced::widget::space::vertical().height(10),
-            text("Change order").size(13),
+                format!("Slot {s0:02}")
+            }
+        } else {
+            format!("Slots {s0:02}–{s1:02} ({} discs)", game.discs.len())
+        };
+
+        let mut meta_bits = vec![slot_summary];
+        if let Some(pid) = &game.product_id {
+            meta_bits.push(pid.clone());
+        }
+        if let Some(region) = &game.region {
+            meta_bits.push(format!("Region {region}"));
+        }
+
+        let mut body = Column::new()
+            .spacing(9)
+            .push(text("Game details").size(18))
+            .push(text(meta_bits.join(" · ")).size(12).style(muted_text));
+
+        let mut release_bits = Vec::new();
+        if let Some(date) = &game.release_date {
+            release_bits.push(date.clone());
+        }
+        if let Some(version) = &game.version {
+            release_bits.push(version.clone());
+        }
+        if !release_bits.is_empty() {
+            body = body.push(text(release_bits.join(" · ")).size(12).style(muted_text));
+        }
+        if let Some(maker) = &game.maker {
+            body = body.push(text(format!("Maker: {maker}")).size(12).style(muted_text));
+        }
+        if let Some(video) = format_video_summary(game.vga, game.wince) {
+            let style = if game.vga == Some(false) {
+                warning_text
+            } else {
+                muted_text
+            };
+            body = body.push(text(format!("Video: {video}")).size(12).style(style));
+        }
+        if let Some(mask) = game.peripherals {
+            let names = card::peripheral_names(mask);
+            if !names.is_empty() {
+                body = body.push(
+                    text(format!("Peripherals: {}", names.join(", ")))
+                        .size(12)
+                        .style(muted_text),
+                );
+            }
+        }
+
+        // Cover art preview & controls
+        if let Some(cover) = &game.cover {
+            body = body.push(
+                container(pixel_art::cover_view(
+                    &cover.preview,
+                    2.0,
+                    Some(Color::from_rgb(0.28, 0.33, 0.42)),
+                    Some(Color::from_rgb(0.12, 0.15, 0.21)),
+                ))
+                .width(Length::Fill)
+                .center_x(Length::Fill),
+            );
+        } else {
+            body = body.push(
+                text("No cover art")
+                    .size(12)
+                    .style(muted_text),
+            );
+        }
+        body = body.push(
+            row![
+                control("Set…", Message::BrowseGameCover, ready).style(button::secondary),
+                control("From disc", Message::ExtractGameCover, ready).style(button::secondary),
+                control(
+                    "Clear",
+                    Message::ClearGameCover,
+                    ready && game.cover.is_some()
+                )
+                .style(button::secondary),
+            ]
+            .spacing(6),
+        );
+
+        body = body
+            .push(text("Title").size(13))
+            .push(text_input("Game title", &game.title).on_input(Message::ChangeTitle))
+            .push(
+                checkbox(game.favorite)
+                    .label("Favorite")
+                    .on_toggle(Message::ChangeFavorite),
+            )
+            .push(text("Collections").size(13))
+            .push(
+                text_input("Racing, Multiplayer", &self.collections_input)
+                    .on_input(Message::ChangeCollections),
+            )
+            .push(
+                text("Separate collection names with commas.")
+                    .size(12)
+                    .style(muted_text),
+            )
+            .push(text("Force VGA (VGA cable)").size(13))
+            .push(
+                pick_list(
+                    &ForceVgaChoice::ALL[..],
+                    Some(ForceVgaChoice::from_option(game.force_vga)),
+                    Message::ChangeCardForceVga,
+                )
+                .width(Length::Fill),
+            );
+        if game.wince {
+            body = body.push(
+                text("Windows CE discs cannot be VGA-patched.")
+                    .size(12)
+                    .style(muted_text),
+            );
+        }
+
+        // Multi-disc management
+        if game.is_multidisc() {
+            let mut disc_col = Column::new().spacing(5).push(
+                row![
+                    text(format!("Discs ({})", game.discs.len())).size(13),
+                    iced::widget::space::horizontal().width(Length::Fill),
+                    control("Ungroup", Message::UngroupCardGame, ready).style(button::secondary),
+                ]
+                .align_y(alignment::Vertical::Center),
+            );
+            for (di, disc) in game.discs.iter().enumerate() {
+                let planned_slot = s0 + di as u16;
+                disc_col = disc_col.push(
+                    row![
+                        text(format!("{planned_slot:02}")).size(12).width(24),
+                        text_input("Disc label", &disc.label)
+                            .on_input(move |v| Message::ChangeDiscLabel(di, v))
+                            .width(Length::Fill),
+                        control("↑", Message::MoveCardDisc(di, -1), ready && di > 0)
+                            .style(button::secondary),
+                        control(
+                            "↓",
+                            Message::MoveCardDisc(di, 1),
+                            ready && di + 1 < game.discs.len()
+                        )
+                        .style(button::secondary),
+                        control("×", Message::RemoveCardDisc(di), ready).style(button::danger),
+                    ]
+                    .spacing(4)
+                    .align_y(alignment::Vertical::Center),
+                );
+            }
+            body = body.push(disc_col);
+        }
+
+        body = body.push(text("Merge / Order").size(13)).push(
+            row![
+                control("Merge ↑", Message::MergeGameWith(-1), ready && index > 0)
+                    .style(button::secondary),
+                control(
+                    "Merge ↓",
+                    Message::MergeGameWith(1),
+                    ready && index + 1 < card.games.len()
+                )
+                .style(button::secondary),
+            ]
+            .spacing(6),
+        );
+
+        body = body.push(
             row![
                 control("Move up", Message::MoveGame(-1), ready && index > 0)
                     .style(button::secondary),
@@ -5631,8 +6862,11 @@ impl App {
                 )
                 .style(button::secondary),
             ]
-            .spacing(7),
-            iced::widget::space::vertical().height(Length::Fill),
+            .spacing(6),
+        );
+
+        column![
+            scrollable(body).height(Length::Fill),
             control("Remove game", Message::RequestRemoveCardGame, ready)
                 .style(button::danger)
                 .width(Length::Fill),
@@ -5657,8 +6891,42 @@ impl App {
             Confirmation::SaveCard => "Write games and install DreamPilot at slot 01? Existing Redump GDIs will also be converted. Their verified replacements will take the place of the originals to conserve card space. Existing menu files and removed game folders will be kept in a recovery backup.".into(),
             Confirmation::OpenCard => "Open another card and discard the current unsaved draft?".into(),
             Confirmation::Close(_) => "Close DreamPilot and discard the unsaved draft?".into(),
-            Confirmation::LaunchGame { slot, .. } => {
-                format!("Launch game in slot {slot:02}? The receiver will exit to the game.")
+            Confirmation::LaunchGame {
+                id,
+                slot,
+                vga_override,
+            } => {
+                let title = self
+                    .console_by_id(*id)
+                    .and_then(|c| {
+                        c.games.iter().find_map(|g| {
+                            g.discs.iter().find(|d| d.slot == *slot).map(|d| {
+                                if g.is_multidisc() {
+                                    let lbl = if d.label.trim().is_empty() {
+                                        format!("Disc {}", d.disc)
+                                    } else {
+                                        d.label.clone()
+                                    };
+                                    format!("{} ({lbl})", g.title)
+                                } else {
+                                    g.title.clone()
+                                }
+                            })
+                        })
+                    });
+                let vga_note = match vga_override {
+                    Some(true) => " Force VGA will be applied for this launch.",
+                    Some(false) => " Force VGA will be skipped for this launch.",
+                    None => "",
+                };
+                match title {
+                    Some(name) => format!(
+                        "Launch {name} (slot {slot:02})?{vga_note} The receiver will exit to the game."
+                    ),
+                    None => format!(
+                        "Launch game in slot {slot:02}?{vga_note} The receiver will exit to the game."
+                    ),
+                }
             }
             Confirmation::FormatVmu { slot, .. } => format!(
                 "Format VMU {slot}? This permanently erases all files on {slot} and initializes a clean 200-block Dreamcast filesystem."
@@ -5689,7 +6957,7 @@ impl App {
     }
 }
 
-fn control(label: impl Into<String>, message: Message, enabled: bool) -> Button<'static, Message> {
+fn control<'a>(label: impl Into<String>, message: Message, enabled: bool) -> Button<'a, Message> {
     button(text(label.into()).size(13))
         .padding([8, 11])
         .on_press_maybe(enabled.then_some(message))

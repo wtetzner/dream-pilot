@@ -1,3 +1,4 @@
+mod artwork;
 mod card;
 mod connection;
 mod desktop;
@@ -438,6 +439,14 @@ enum Transfer {
         /// Set BIOS auto start (on or off).
         #[arg(long, value_name = "STATE")]
         autostart: Option<ToggleSetting>,
+
+        /// Force VGA output (IP.BIN RAM patch) for non-VGA discs when a VGA cable is connected (on or off).
+        #[arg(long, value_name = "STATE")]
+        force_vga: Option<ToggleSetting>,
+
+        /// Set default Dreamcast Games tab layout (list, grid, or compact).
+        #[arg(long, value_name = "VIEW", value_parser = system::GamesLayout::parse)]
+        games_view: Option<system::GamesLayout>,
 
         #[command(subcommand)]
         command: Option<SystemCommand>,
@@ -1271,6 +1280,8 @@ fn execute(transfer: &Transfer) -> Result<ExitCode, String> {
             language,
             audio,
             autostart,
+            force_vga,
+            games_view,
             command,
         } => {
             if let Some(SystemCommand::ExitBios {
@@ -1313,6 +1324,15 @@ fn execute(transfer: &Transfer) -> Result<ExitCode, String> {
                     &mut receiver,
                     auto == ToggleSetting::On,
                 )?);
+            }
+            if let Some(vga) = *force_vga {
+                state = Some(system::set_force_vga(
+                    &mut receiver,
+                    vga == ToggleSetting::On,
+                )?);
+            }
+            if let Some(view) = *games_view {
+                state = Some(system::set_games_view(&mut receiver, view)?);
             }
             let state = match state {
                 Some(s) => s,
@@ -1483,6 +1503,18 @@ fn print_bios_state(state: &system::SystemState) {
         println!("Auto start: {}", if state.autostart { "On" } else { "Off" });
     } else {
         println!("BIOS settings: Unavailable");
+    }
+    if let Some(cable) = state.vga_cable {
+        println!(
+            "AV cable: {}",
+            if cable { "VGA" } else { "Non-VGA (Composite / RGB)" }
+        );
+    }
+    if let Some(vga) = state.force_vga {
+        println!("Force VGA: {}", if vga { "On" } else { "Off" });
+    }
+    if let Some(view) = state.games_view {
+        println!("Default games view: {view}");
     }
 }
 
@@ -1846,27 +1878,67 @@ mod tests {
     #[test]
     fn parses_gdemu_subcommands_and_connection_options() {
         let Transfer::Games {
-            command: games::Command::List { connection },
-        } = parse(&["games", "list", "--host", "dc.local", "--port", "17422"]).unwrap()
+            command:
+                games::Command::List {
+                    connection,
+                    filter,
+                    sort,
+                },
+        } = parse(&[
+            "games",
+            "list",
+            "--host",
+            "dc.local",
+            "--port",
+            "17422",
+            "--filter",
+            "non-vga",
+            "--sort",
+            "non-vga",
+        ])
+        .unwrap()
         else {
             panic!("expected a network game list");
         };
         assert_eq!(connection.host.as_deref(), Some("dc.local"));
         assert_eq!(connection.port, 17422);
+        assert_eq!(filter, games::CliGameFilter::NonVga);
+        assert_eq!(sort, games::CliGameSort::NonVga);
 
         let Transfer::Games {
-            command: games::Command::Launch { connection, target },
-        } = parse(&["games", "launch", "--serial", "COM3", "Soulcalibur"]).unwrap()
+            command:
+                games::Command::Launch {
+                    connection,
+                    disc,
+                    force_vga,
+                    no_force_vga,
+                    target,
+                },
+        } = parse(&[
+            "games",
+            "launch",
+            "--serial",
+            "COM3",
+            "--disc",
+            "2",
+            "--force-vga",
+            "Soulcalibur",
+        ])
+        .unwrap()
         else {
             panic!("expected a serial game launch");
         };
         assert_eq!(connection.serial.as_deref(), Some("COM3"));
+        assert_eq!(disc, Some(2));
+        assert!(force_vga && !no_force_vga);
         assert_eq!(target, games::LaunchTarget::Title("Soulcalibur".into()));
         assert!(matches!(
-            parse(&["games", "launch", "0012"]).unwrap(),
+            parse(&["games", "launch", "--no-force-vga", "0012"]).unwrap(),
             Transfer::Games {
                 command: games::Command::Launch {
                     target: games::LaunchTarget::Slot(12),
+                    force_vga: false,
+                    no_force_vga: true,
                     ..
                 },
             }
@@ -1875,6 +1947,7 @@ mod tests {
             &["games", "launch"][..],
             &["games", "launch", "0"][..],
             &["games", "launch", "10000"][..],
+            &["games", "launch", "--force-vga", "--no-force-vga", "2"][..],
             &["games", "list", "--serial", "COM3", "--host", "dc.local"][..],
             &[
                 "games", "launch", "--serial", "COM3", "--port", "17422", "2",
@@ -1888,6 +1961,17 @@ mod tests {
         assert!(help.contains("<SLOT|TITLE>"), "{help}");
         assert!(help.contains("--host <HOST>"), "{help}");
         assert!(help.contains("--serial <DEVICE>"), "{help}");
+
+        let Transfer::System {
+            force_vga,
+            games_view,
+            ..
+        } = parse(&["system", "--force-vga", "on", "--games-view", "grid"]).unwrap()
+        else {
+            panic!("expected system command");
+        };
+        assert_eq!(force_vga, Some(ToggleSetting::On));
+        assert_eq!(games_view, Some(system::GamesLayout::Grid));
     }
 
     #[test]

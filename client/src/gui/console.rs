@@ -7,7 +7,7 @@ use crate::vmu_ops::{
     self, FileDetails, PixelImage, RichCatalog, RichFile, SlotInfo, SlotPresence,
 };
 use crate::{query_slots, Slot, DEFAULT_PORT, MAX_VMUS};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::path::PathBuf;
 
@@ -48,6 +48,10 @@ pub(super) enum GameFilter {
     #[default]
     All,
     Favorites,
+    NonVga,
+    VgaSupported,
+    MultiDisc,
+    WinCe,
     Collection(String),
 }
 
@@ -56,17 +60,111 @@ impl fmt::Display for GameFilter {
         match self {
             Self::All => f.write_str("All games"),
             Self::Favorites => f.write_str("Favorites"),
+            Self::NonVga => f.write_str("Non-VGA"),
+            Self::VgaSupported => f.write_str("VGA supported"),
+            Self::MultiDisc => f.write_str("Multi-disc"),
+            Self::WinCe => f.write_str("Windows CE"),
             Self::Collection(name) => f.write_str(name),
         }
     }
 }
 
 impl GameFilter {
-    pub(super) fn matches(&self, favorite: bool, collections: &[String]) -> bool {
+    pub(super) fn matches_meta(
+        &self,
+        favorite: bool,
+        vga: Option<bool>,
+        wince: bool,
+        multidisc: bool,
+        collections: &[String],
+    ) -> bool {
         match self {
             Self::All => true,
             Self::Favorites => favorite,
+            Self::NonVga => vga == Some(false),
+            Self::VgaSupported => vga == Some(true),
+            Self::MultiDisc => multidisc,
+            Self::WinCe => wince,
             Self::Collection(name) => collections.contains(name),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum GameSort {
+    #[default]
+    Slot,
+    TitleAsc,
+    TitleDesc,
+    DateAsc,
+    DateDesc,
+    Region,
+    NonVga,
+    Vga,
+}
+
+impl GameSort {
+    pub(super) const ALL: [Self; 8] = [
+        Self::Slot,
+        Self::TitleAsc,
+        Self::TitleDesc,
+        Self::DateAsc,
+        Self::DateDesc,
+        Self::Region,
+        Self::NonVga,
+        Self::Vga,
+    ];
+}
+
+impl fmt::Display for GameSort {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Slot => f.write_str("Sort: Catalog"),
+            Self::TitleAsc => f.write_str("Sort: Title (A–Z)"),
+            Self::TitleDesc => f.write_str("Sort: Title (Z–A)"),
+            Self::DateAsc => f.write_str("Sort: Date (oldest)"),
+            Self::DateDesc => f.write_str("Sort: Date (newest)"),
+            Self::Region => f.write_str("Sort: Region"),
+            Self::NonVga => f.write_str("Sort: Non-VGA first"),
+            Self::Vga => f.write_str("Sort: VGA first"),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum ForceVgaChoice {
+    #[default]
+    Default,
+    ForceOn,
+    ForceOff,
+}
+
+impl ForceVgaChoice {
+    pub(super) const ALL: [Self; 3] = [Self::Default, Self::ForceOn, Self::ForceOff];
+
+    pub(super) fn from_option(v: Option<bool>) -> Self {
+        match v {
+            None => Self::Default,
+            Some(true) => Self::ForceOn,
+            Some(false) => Self::ForceOff,
+        }
+    }
+
+    pub(super) fn to_option(self) -> Option<bool> {
+        match self {
+            Self::Default => None,
+            Self::ForceOn => Some(true),
+            Self::ForceOff => Some(false),
+        }
+    }
+}
+
+impl fmt::Display for ForceVgaChoice {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Default => f.write_str("Console default"),
+            Self::ForceOn => f.write_str("Force VGA"),
+            Self::ForceOff => f.write_str("Never force VGA"),
         }
     }
 }
@@ -236,8 +334,15 @@ pub(super) struct ConsoleSession {
     pub upload_name: String,
     pub batch_slots: Vec<Slot>,
     pub games: Vec<DesktopGame>,
+    pub selected_game: Option<usize>,
+    pub selected_disc: usize,
+    pub game_covers: HashMap<usize, PixelImage>,
+    pub game_cover_loading: Option<usize>,
+    pub game_cover_failed: HashSet<usize>,
     pub game_search: String,
     pub game_filter: GameFilter,
+    pub game_sort: GameSort,
+    pub launch_vga_override: Option<bool>,
     pub game_slot_input: String,
     pub timezone_search: String,
     pub timezone_choice: Option<String>,
@@ -328,9 +433,16 @@ impl ConsoleSession {
             upload_replace: true,
             upload_name: String::new(),
             batch_slots: Vec::new(),
+            selected_game: (!probed.games.is_empty()).then_some(0),
+            selected_disc: 0,
+            game_covers: HashMap::new(),
+            game_cover_loading: None,
+            game_cover_failed: HashSet::new(),
             games: probed.games,
             game_search: String::new(),
             game_filter: GameFilter::All,
+            game_sort: GameSort::Slot,
+            launch_vga_override: None,
             game_slot_input: String::new(),
             timezone_search: String::new(),
             timezone_choice,
@@ -379,6 +491,22 @@ impl ConsoleSession {
             self.console_id(),
             &self.endpoint,
         )
+    }
+
+    pub(super) fn apply_games(&mut self, games: Vec<DesktopGame>) {
+        self.games = games;
+        self.game_covers.clear();
+        self.game_cover_loading = None;
+        self.game_cover_failed.clear();
+        self.selected_disc = 0;
+        if let Some(sel) = self.selected_game {
+            if sel >= self.games.len() {
+                self.selected_game = (!self.games.is_empty()).then_some(0);
+            }
+        } else {
+            self.selected_game = (!self.games.is_empty()).then_some(0);
+        }
+        self.normalize_tab();
     }
 
     pub(super) fn has_games(&self) -> bool {
@@ -700,35 +828,53 @@ impl ConsoleSession {
             .or(file.icon.as_ref())
     }
 
-    pub(super) fn has_visible_animation(&self) -> bool {
+    pub(super) fn min_visible_anim_speed(&self) -> Option<u16> {
         if self.tab != ConsoleTab::Vmus {
-            return false;
+            return None;
         }
-        match self.vmu_view {
-            VmuSubView::Grid => self.slots.iter().any(|s| {
-                s.game_icon
-                    .as_ref()
-                    .is_some_and(|g| g.frames.len() >= 2 && g.anim_speed > 0)
-            }),
-            VmuSubView::Files => {
-                let list_animated = self
-                    .active_slot
-                    .zip(self.active_catalog())
-                    .is_some_and(|(slot, cat)| {
-                        cat.files.iter().any(|f| {
-                            self.details_cache
-                                .get(&(slot, f.raw_name))
-                                .is_some_and(|d| d.icons.len() >= 2 && d.icon_anim_speed > 0)
-                        })
-                    });
-                list_animated
-                    || (self.vmu_right_pane == VmuRightPane::Details
-                        && self
-                            .active_file_details()
-                            .is_some_and(|d| d.icons.len() >= 2 && d.icon_anim_speed > 0))
+        let mut min_speed: Option<u16> = None;
+        let mut note = |speed: u16| {
+            if speed > 0 {
+                min_speed = Some(min_speed.map_or(speed, |cur| cur.min(speed)));
             }
-            VmuSubView::Customize => false,
+        };
+        match self.vmu_view {
+            VmuSubView::Grid => {
+                for s in &self.slots {
+                    if let Some(g) = s.game_icon.as_ref().filter(|g| g.frames.len() >= 2) {
+                        note(g.anim_speed);
+                    }
+                }
+            }
+            VmuSubView::Files => {
+                if let Some((slot, cat)) = self.active_slot.zip(self.active_catalog()) {
+                    for f in &cat.files {
+                        if let Some(d) = self
+                            .details_cache
+                            .get(&(slot, f.raw_name))
+                            .filter(|d| d.icons.len() >= 2)
+                        {
+                            note(d.icon_anim_speed);
+                        }
+                    }
+                }
+                if self.vmu_right_pane == VmuRightPane::Details {
+                    if let Some(d) = self
+                        .active_file_details()
+                        .filter(|d| d.icons.len() >= 2)
+                    {
+                        note(d.icon_anim_speed);
+                    }
+                }
+            }
+            VmuSubView::Customize => {}
         }
+        min_speed
+    }
+
+    #[cfg(test)]
+    pub(super) fn has_visible_animation(&self) -> bool {
+        self.min_visible_anim_speed().is_some()
     }
 }
 
@@ -959,6 +1105,9 @@ mod tests {
             language: system::BiosLanguage::English,
             stereo: true,
             autostart: true,
+            vga_cable: Some(true),
+            force_vga: Some(false),
+            games_view: Some(system::GamesLayout::List),
         };
         let mut session = ConsoleSession::from_probe(
             ConsoleId(1),
@@ -1219,6 +1368,9 @@ mod tests {
             language: system::BiosLanguage::English,
             stereo: true,
             autostart: true,
+            vga_cable: Some(true),
+            force_vga: Some(false),
+            games_view: Some(system::GamesLayout::List),
         };
         let probed = ProbedConsole {
             endpoint: Endpoint::Network((Ipv4Addr::new(192, 168, 2, 98), 17421).into()),

@@ -107,8 +107,8 @@ static void check_game_hierarchy(void) {
 
     // X from a custom collection opens the shortcut Favorites list too.
     no_action(tap(&ui, UI_Y, false, false));
-    no_action(tap(&ui, UI_DOWN, false, false));
-    no_action(tap(&ui, UI_DOWN, false, false));
+    for(size_t i = 0; i < UI_FILTER_COLLECTION; ++i)
+        no_action(tap(&ui, UI_DOWN, false, false));
     no_action(tap(&ui, UI_A, false, false));
     assert(ui.games_view == UI_GAMES_COLLECTION && ui.filter == UI_FILTER_COLLECTION && ui.visible_count == 2);
     no_action(tap(&ui, UI_X, false, false));
@@ -432,8 +432,26 @@ static void check_system_tab(void) {
     event = connection_tap(&ui, UI_A, false, false, &snapshot);
     assert(event.action == UI_ACTION_SYSTEM_AUTOSTART && event.slot == 0);
 
+    // Force VGA toggle and Default games view cycling.
+    goto_system_row(&ui, UI_SYSTEM_FORCE_VGA, &snapshot);
+    event = connection_tap(&ui, UI_A, false, false, &snapshot);
+    assert(event.action == UI_ACTION_FORCE_VGA && event.slot == 1);
+    snapshot.force_vga = true;
+    event = connection_tap(&ui, UI_A, false, false, &snapshot);
+    assert(event.action == UI_ACTION_FORCE_VGA && event.slot == 0);
+
+    goto_system_row(&ui, UI_SYSTEM_GAMES_VIEW, &snapshot);
+    event = connection_tap(&ui, UI_A, false, false, &snapshot);
+    assert(event.action == UI_ACTION_GAMES_LAYOUT && event.slot == RECEIVER_GAMES_LAYOUT_GRID &&
+           ui.games_layout == RECEIVER_GAMES_LAYOUT_GRID);
+    snapshot.default_games_layout = RECEIVER_GAMES_LAYOUT_GRID;
+    event = connection_tap(&ui, UI_A, false, false, &snapshot);
+    assert(event.action == UI_ACTION_GAMES_LAYOUT && event.slot == RECEIVER_GAMES_LAYOUT_COMPACT &&
+           ui.games_layout == RECEIVER_GAMES_LAYOUT_COMPACT);
+
     // Unavailable BIOS settings block language/audio/autostart actions cleanly.
     snapshot.system_settings_available = false;
+    goto_system_row(&ui, UI_SYSTEM_AUTOSTART, &snapshot);
     no_action(connection_tap(&ui, UI_A, false, false, &snapshot));
     goto_system_row(&ui, UI_SYSTEM_LANGUAGE_ITEM, &snapshot);
     no_action(connection_tap(&ui, UI_A, false, false, &snapshot));
@@ -836,6 +854,174 @@ static void check_vmu_customize_and_grid_animation(void) {
     assert(ui.vmu_view == UI_VMU_GRID && strstr(ui.vmu_notice, "changed"));
 }
 
+static void check_multidisc_picker(void) {
+    static struct gdemu_disc shenmue_discs[3] = {
+        {.slot = 3, .disc = 1, .label = "Disc 1"},
+        {.slot = 4, .disc = 2, .label = "Disc 2"},
+        {.slot = 5, .disc = 3, .label = "Disc 3"},
+    };
+    struct gdemu_game saved = games[1];
+    games[1].slot = 3;
+    games[1].discs = shenmue_discs;
+    games[1].disc_count = 3;
+
+    struct receiver_ui ui;
+    receiver_ui_init(&ui, true, true, false);
+    no_action(tap(&ui, UI_DOWN, false, false));
+    assert(ui.selected == 1);
+    size_t sel = 0;
+    assert(receiver_ui_selected_game(&ui, &sel) && sel == 1);
+
+    // Pressing A on a multi-disc game opens the disc picker instead of launching immediately.
+    no_action(tap(&ui, UI_A, false, false));
+    assert(ui.games_view == UI_GAMES_DISC_PICKER && ui.disc_selected == 0);
+
+    // Navigate to Disc 3 and cancel with B.
+    no_action(tap(&ui, UI_DOWN, false, false));
+    no_action(tap(&ui, UI_DOWN, false, false));
+    assert(ui.disc_selected == 2);
+    no_action(tap(&ui, UI_B, false, false));
+    assert(ui.games_view == UI_GAMES_LIST && ui.selected == 1);
+
+    // Re-open disc picker, choose Disc 2, and launch slot 4.
+    no_action(tap(&ui, UI_A, false, false));
+    assert(ui.games_view == UI_GAMES_DISC_PICKER && ui.disc_selected == 0);
+    no_action(tap(&ui, UI_DOWN, false, false));
+    struct receiver_ui_event ev = tap(&ui, UI_A, false, false);
+    assert(ev.action == UI_ACTION_LAUNCH && ev.slot == 4);
+
+    // Switching tabs closes the disc picker back to its parent view.
+    no_action(tap(&ui, UI_NEXT_TAB, false, false));
+    assert(ui.tab == UI_TAB_VMUS && ui.games_view == UI_GAMES_LIST);
+
+    games[1] = saved;
+}
+
+static void check_games_sort_jump_and_views(void) {
+    struct gdemu_game saved[23];
+    size_t saved_count = game_count;
+    memcpy(saved, games, sizeof(saved));
+    memset(games, 0, sizeof(games));
+    game_count = 6;
+
+    /* Out-of-order titles, dates, regions, VGA flags, and WinCE. */
+    games[0].slot = 2; snprintf(games[0].title, sizeof(games[0].title), "Sonic Adventure");
+    snprintf(games[0].region, sizeof(games[0].region), "U");
+    snprintf(games[0].release_date, sizeof(games[0].release_date), "1999-09-09");
+    games[0].vga = GDEMU_VGA_YES;
+
+    games[1].slot = 3; snprintf(games[1].title, sizeof(games[1].title), "Hydro Thunder");
+    snprintf(games[1].region, sizeof(games[1].region), "U");
+    snprintf(games[1].release_date, sizeof(games[1].release_date), "1999-08-19");
+    games[1].vga = GDEMU_VGA_NO;
+
+    games[2].slot = 4; snprintf(games[2].title, sizeof(games[2].title), "Bangai-O");
+    snprintf(games[2].region, sizeof(games[2].region), "E");
+    snprintf(games[2].release_date, sizeof(games[2].release_date), "2000-10-20");
+    games[2].vga = GDEMU_VGA_NO;
+
+    games[3].slot = 5; snprintf(games[3].title, sizeof(games[3].title), "Sega Rally 2");
+    snprintf(games[3].region, sizeof(games[3].region), "J");
+    snprintf(games[3].release_date, sizeof(games[3].release_date), "1999-01-28");
+    games[3].vga = GDEMU_VGA_YES;
+    games[3].wince = true;
+
+    games[4].slot = 6; snprintf(games[4].title, sizeof(games[4].title), "18 Wheeler");
+    snprintf(games[4].region, sizeof(games[4].region), "U");
+    snprintf(games[4].release_date, sizeof(games[4].release_date), "2001-05-22");
+    games[4].vga = GDEMU_VGA_YES;
+
+    games[5].slot = 7; snprintf(games[5].title, sizeof(games[5].title), "Crazy Taxi");
+    snprintf(games[5].region, sizeof(games[5].region), "JUE");
+    games[5].vga = GDEMU_VGA_YES;
+
+    struct receiver_ui ui;
+    receiver_ui_init(&ui, true, true, false);
+    assert(ui.game_sort == UI_SORT_SLOT && ui.visible_count == 6 && ui.visible[0] == 0);
+
+    /* Open Start Options modal -> switch Sort to Title (A-Z), preserving Sonic Adventure. */
+    no_action(tap(&ui, UI_START, false, false));
+    assert(ui.games_view == UI_GAMES_OPTIONS && ui.games_options_row == 0);
+    no_action(tap(&ui, UI_DOWN, false, false)); /* row 1: View */
+    no_action(tap(&ui, UI_RIGHT, false, false)); /* Cover Grid */
+    assert(ui.games_layout == RECEIVER_GAMES_LAYOUT_GRID);
+    no_action(tap(&ui, UI_DOWN, false, false)); /* row 2: Sort */
+    no_action(tap(&ui, UI_RIGHT, false, false)); /* Title (A-Z) */
+    assert(ui.game_sort == UI_SORT_TITLE_ASC);
+    /* Order: 18 Wheeler(4), Bangai-O(2), Crazy Taxi(5), Hydro Thunder(1), Sega Rally 2(3), Sonic Adventure(0) */
+    assert(ui.visible[0] == 4 && ui.visible[1] == 2 && ui.visible[2] == 5 &&
+           ui.visible[3] == 1 && ui.visible[4] == 3 && ui.visible[5] == 0);
+    assert(ui.selected == 5); /* preserved Sonic Adventure */
+
+    /* Quick jump to 'H' -> Hydro Thunder */
+    no_action(tap(&ui, UI_UP, false, false)); /* row 1 */
+    no_action(tap(&ui, UI_UP, false, false)); /* row 0: Quick jump */
+    struct receiver_ui_jump_group groups[RECEIVER_UI_JUMP_MAX];
+    size_t gn = receiver_ui_jump_groups(&ui, groups, RECEIVER_UI_JUMP_MAX);
+    assert(gn == 5); /* #, B, C, H, S */
+    assert(!strcmp(groups[0].label, "#") && !strcmp(groups[3].label, "H") && groups[3].first == 3);
+    assert(ui.jump_selected == 4); /* S */
+    no_action(tap(&ui, UI_LEFT, false, false)); /* H */
+    no_action(tap(&ui, UI_A, false, false)); /* Jump & close options */
+    assert(ui.games_view == UI_GAMES_LIST && ui.selected == 3 && ui.visible[ui.selected] == 1);
+
+    /* 2D Grid navigation: from index 3 (row 0 col 3), Down moves to last available (index 5). */
+    no_action(tap(&ui, UI_DOWN, false, false));
+    assert(ui.selected == 5);
+    no_action(tap(&ui, UI_LEFT, false, false));
+    assert(ui.selected == 4);
+    uint16_t grid_ids[RECEIVER_UI_GRID_VISIBLE];
+    assert(receiver_ui_visible_grid_games(&ui, grid_ids) == 6);
+
+    /* Keyboard quick jump directly on Games tab ('b' -> Bangai-O at index 1). */
+    no_action(receiver_ui_key_event(&ui, UI_KEY_CHAR, 'b', false));
+    assert(ui.selected == 1 && ui.visible[ui.selected] == 2);
+
+    /* Non-VGA filter via Start Options -> Filter row. */
+    no_action(tap(&ui, UI_START, false, false));
+    no_action(tap(&ui, UI_DOWN, false, false)); /* 1: View */
+    no_action(tap(&ui, UI_RIGHT, false, false)); /* Compact */
+    assert(ui.games_layout == RECEIVER_GAMES_LAYOUT_COMPACT);
+    no_action(tap(&ui, UI_DOWN, false, false)); /* 2: Sort */
+    no_action(tap(&ui, UI_DOWN, false, false)); /* 3: Filter */
+    no_action(tap(&ui, UI_RIGHT, false, false)); /* Favorites */
+    no_action(tap(&ui, UI_RIGHT, false, false)); /* Non-VGA */
+    assert(ui.filter == UI_FILTER_NON_VGA && ui.visible_count == 2);
+    /* Non-VGA games sorted A-Z: Bangai-O (slot 4), Hydro Thunder (slot 3). */
+    assert(ui.visible[0] == 2 && ui.visible[1] == 1);
+
+    /* One-shot Force VGA override on row 4 propagates to UI_ACTION_LAUNCH. */
+    no_action(tap(&ui, UI_DOWN, false, false)); /* 4: Force VGA */
+    no_action(tap(&ui, UI_A, false, false)); /* Force On */
+    assert(ui.launch_vga_override == GDEMU_FORCE_VGA_ON);
+    no_action(tap(&ui, UI_B, false, false)); /* Close options */
+    struct receiver_ui_event ev = tap(&ui, UI_A, false, false);
+    assert(ev.action == UI_ACTION_LAUNCH && ev.slot == 4 &&
+           ev.vga_override == GDEMU_FORCE_VGA_ON);
+
+    /* Metadata filter counts. */
+    assert(receiver_ui_filter_game_count(UI_FILTER_NON_VGA) == 2);
+    assert(receiver_ui_filter_game_count(UI_FILTER_VGA) == 4);
+    assert(receiver_ui_filter_game_count(UI_FILTER_WINCE) == 1);
+    assert(receiver_ui_filter_game_count(UI_FILTER_REGION_E) == 2); /* E + JUE */
+    assert(receiver_ui_filter_game_count(UI_FILTER_REGION_J) == 2); /* J + JUE */
+
+    /* Sort by Non-VGA first places both Non-VGA titles before VGA titles. */
+    no_action(tap(&ui, UI_X, false, false)); /* Favorites */
+    no_action(tap(&ui, UI_X, false, false)); /* All */
+    no_action(tap(&ui, UI_START, false, false));
+    no_action(tap(&ui, UI_DOWN, false, false)); /* 1 */
+    no_action(tap(&ui, UI_DOWN, false, false)); /* 2: Sort */
+    while(ui.game_sort != UI_SORT_NON_VGA)
+        no_action(tap(&ui, UI_RIGHT, false, false));
+    assert(ui.visible_count == 6);
+    assert(games[ui.visible[0]].vga == GDEMU_VGA_NO && games[ui.visible[1]].vga == GDEMU_VGA_NO);
+    assert(games[ui.visible[2]].vga == GDEMU_VGA_YES);
+
+    memcpy(games, saved, sizeof(saved));
+    game_count = saved_count;
+}
+
 int main(void) {
     for(size_t i = 0; i < game_count; ++i) {
         games[i].slot = i + 2;
@@ -899,35 +1085,39 @@ int main(void) {
     assert(ui.games_view == UI_GAMES_COLLECTIONS && ui.filter_selected == UI_FILTER_FAVORITES);
     no_action(tap(&ui, UI_UP, false, false));
     no_action(tap(&ui, UI_UP, false, false));
-    assert(ui.filter_selected == 11 && ui.filter_scroll == 4);
+    size_t last_filter = receiver_ui_filter_count() - 1;
+    size_t expected_scroll = last_filter + 1 - RECEIVER_UI_FILTER_ROWS;
+    assert(ui.filter_selected == last_filter && ui.filter_scroll == expected_scroll);
     no_action(tap(&ui, UI_A, false, false));
-    assert(ui.games_view == UI_GAMES_COLLECTION && ui.filter == 11 &&
+    assert(ui.games_view == UI_GAMES_COLLECTION && ui.filter == last_filter &&
            ui.visible_count == 1 && !ui.selected && !ui.scroll);
     assert(strcmp(receiver_ui_filter_name(ui.filter), "Last") == 0);
     event = tap(&ui, UI_A, false, false);
     assert(event.action == UI_ACTION_LAUNCH && event.slot == 24);
     no_action(tap(&ui, UI_B, false, false));
-    assert(ui.games_view == UI_GAMES_COLLECTIONS && ui.filter_selected == 11 && ui.filter_scroll == 4);
+    assert(ui.games_view == UI_GAMES_COLLECTIONS && ui.filter_selected == last_filter &&
+           ui.filter_scroll == expected_scroll);
     no_action(tap(&ui, UI_NEXT_TAB, false, false));
     assert(ui.tab == UI_TAB_VMUS);
     no_action(tap(&ui, UI_B, false, false));
     assert(ui.tab == UI_TAB_VMUS);
     no_action(tap(&ui, UI_PREV_TAB, false, false));
     assert(ui.tab == UI_TAB_GAMES && ui.games_view == UI_GAMES_COLLECTIONS &&
-           ui.filter_selected == 11 && ui.filter_scroll == 4);
+           ui.filter_selected == last_filter && ui.filter_scroll == expected_scroll);
     no_action(tap(&ui, UI_UP, false, false));
     no_action(tap(&ui, UI_A, false, false));
-    assert(ui.games_view == UI_GAMES_COLLECTION && ui.filter == 10 &&
+    assert(ui.games_view == UI_GAMES_COLLECTION && ui.filter == last_filter - 1 &&
            !ui.visible_count && !ui.selected && !ui.scroll);
     no_action(tap(&ui, UI_A, false, false));
     no_action(tap(&ui, UI_UP, false, false));
     assert(!ui.selected && !ui.scroll);
     no_action(tap(&ui, UI_B, false, false));
-    assert(ui.games_view == UI_GAMES_COLLECTIONS && ui.filter_selected == 10 && ui.filter_scroll == 4);
+    assert(ui.games_view == UI_GAMES_COLLECTIONS && ui.filter_selected == last_filter - 1 &&
+           ui.filter_scroll == expected_scroll);
     no_action(tap(&ui, UI_B, false, false));
     assert(ui.games_view == UI_GAMES_LIST && ui.filter == UI_FILTER_ALL && ui.visible_count == 23);
 
-    no_action(tap(&ui, UI_START | UI_A, true, false));
+    no_action(tap(&ui, UI_NEXT_TAB | UI_A, true, false));
     assert(ui.tab == UI_TAB_VMUS);
     no_action(tap(&ui, UI_UP, false, false));
     assert(ui.vmu_selected == 6);
@@ -976,6 +1166,8 @@ int main(void) {
     assert(ui.tab == UI_TAB_CONNECTION);
 
     check_game_hierarchy();
+    check_multidisc_picker();
+    check_games_sort_jump_and_views();
     check_launch_modal();
     check_timezone_picker();
     check_fixed_offset_picker();

@@ -84,12 +84,11 @@ if [[ -n ${GDEMU_CATALOG:-} ]]; then
     cp -- "$GDEMU_CATALOG" "$scratch/$catalog_name"
     disc_files+=(-f "$catalog_name")
 else
-    # Reserve enough sectors for a catalog authored by the desktop client.
-    # Keep this marker and size in sync with client/src/menu_image.rs.
+    # Include a small template marker catalog; the desktop client dynamically
+    # repacks 01/disc.cdi with CATALOG.TOM and optional ARTWORK.BIN on save.
     printf '# DreamPilot empty template\nversion = 1\n' > "$scratch/CATALOG.TOM"
     marker_size=$(wc -c < "$scratch/CATALOG.TOM")
-    # Append a precise number of bytes without a platform-specific truncate.
-    padding=$((4194304 - marker_size))
+    padding=$((2048 - marker_size))
     head -c "$padding" /dev/zero | tr '\000' ' ' >> "$scratch/CATALOG.TOM"
     disc_files+=(-f CATALOG.TOM)
 fi

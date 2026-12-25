@@ -33,6 +33,8 @@ static struct sockaddr_in sent_to;
 static size_t stored_zone;
 static bool stored_checkpoint = true;
 static bool stored_ntp = true;
+static bool stored_force_vga = false;
+static uint8_t stored_games_layout = RECEIVER_GAMES_LAYOUT_LIST;
 static unsigned checkpoint_writes;
 static int64_t checkpoint_time;
 static enum receiver_settings_status checkpoint_write_status = RECEIVER_SETTINGS_OK;
@@ -46,7 +48,10 @@ enum { FAKE_SOCKET = 52 };
 enum receiver_settings_status receiver_settings_load(struct receiver_preferences *prefs) {
     ++settings_loads;
     if(load_status == RECEIVER_SETTINGS_OK)
-        *prefs = (struct receiver_preferences){stored_zone, stored_checkpoint, stored_ntp};
+        *prefs = (struct receiver_preferences){
+            stored_zone, stored_checkpoint, stored_ntp,
+            stored_force_vga, stored_games_layout,
+        };
     return load_status;
 }
 
@@ -57,6 +62,8 @@ enum receiver_settings_status receiver_settings_save(const struct receiver_prefe
         stored_zone = prefs->zone;
         stored_checkpoint = prefs->checkpoint;
         stored_ntp = prefs->ntp_enabled;
+        stored_force_vga = prefs->force_vga;
+        stored_games_layout = prefs->games_layout;
         load_status = RECEIVER_SETTINGS_OK;
     }
     return save_status;

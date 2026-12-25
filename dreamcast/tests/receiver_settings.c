@@ -370,9 +370,10 @@ static void test_preference_upgrade(void) {
     size_t zone = find_zone("Asia/Tokyo");
     assert(save_zone(zone) == RECEIVER_SETTINGS_OK);
 
-    /* A version-one configuration used the last two payload bytes as padding. */
+    /* A version-one configuration used the last three payload bytes as padding. */
     uint8_t *record = flash + START + BLOCK;
     record[2 + 8] = 1;
+    record[2 + 57] = 0xff;
     record[2 + 58] = 0xff;
     record[2 + 59] = 0xff;
     put16(record + 62, crc16(record, 62));
@@ -381,11 +382,13 @@ static void test_preference_upgrade(void) {
     int writes = write_calls;
     assert(save_zone(zone) == RECEIVER_SETTINGS_OK && write_calls == writes);
 
-    /* A version-two configuration stored checkpoint at byte 59 and left 58 erased. */
+    /* A version-two configuration stored checkpoint at byte 59 and left 57..58 erased. */
     record[2 + 8] = 2;
+    record[2 + 57] = 0xff;
     record[2 + 58] = 0xff;
     record[2 + 59] = 0;
     put16(record + 62, crc16(record, 62));
+    memcpy(before, flash, sizeof(flash));
     memcpy(before, flash, sizeof(flash));
     expect_preferences(zone, false, true);
     struct receiver_preferences prefs = {
@@ -393,35 +396,62 @@ static void test_preference_upgrade(void) {
     };
     assert(receiver_settings_save(&prefs) == RECEIVER_SETTINGS_OK && write_calls == writes);
 
+    /* A version-three configuration stored ntp at 58, checkpoint at 59, and left 57 erased. */
+    record[2 + 8] = 3;
+    record[2 + 57] = 0xff;
+    record[2 + 58] = 1;
+    record[2 + 59] = 0;
+    put16(record + 62, crc16(record, 62));
+    memcpy(before, flash, sizeof(flash));
+    memcpy(before, flash, sizeof(flash));
+    expect_preferences(zone, false, true);
+    assert(receiver_settings_save(&prefs) == RECEIVER_SETTINGS_OK && write_calls == writes);
+
     /* Version-two records must reject checkpoint value 2. */
+    record[2 + 8] = 2;
+    record[2 + 58] = 0xff;
     record[2 + 59] = 2;
     put16(record + 62, crc16(record, 62));
     assert(receiver_settings_load(&prefs) == RECEIVER_SETTINGS_INVALID);
     record[2 + 59] = 0;
     put16(record + 62, crc16(record, 62));
+    memcpy(before, flash, sizeof(flash));
 
     prefs.zone = zone;
     prefs.checkpoint = false;
     prefs.ntp_enabled = false;
+    prefs.force_vga = true;
+    prefs.games_layout = RECEIVER_GAMES_LAYOUT_GRID;
     assert(receiver_settings_save(&prefs) == RECEIVER_SETTINGS_OK);
     assert(write_calls == writes + 2);
     verify_block(4, 27);
-    assert(physical(4)[2 + 8] == 3 && physical(4)[2 + 58] == 0 && physical(4)[2 + 59] == 0);
+    assert(physical(4)[2 + 8] == 4 && physical(4)[2 + 57] == 0x03 &&
+           physical(4)[2 + 58] == 0 && physical(4)[2 + 59] == 0);
     verify_prefix_unchanged(3);
     expect_preferences(zone, false, false);
+    struct receiver_preferences loaded = {0};
+    assert(receiver_settings_load(&loaded) == RECEIVER_SETTINGS_OK);
+    assert(loaded.force_vga && loaded.games_layout == RECEIVER_GAMES_LAYOUT_GRID);
     assert(receiver_settings_save(&prefs) == RECEIVER_SETTINGS_OK && write_calls == writes + 2);
 
     prefs.zone = find_zone("UTC-08:00");
+    prefs.force_vga = false;
+    prefs.games_layout = RECEIVER_GAMES_LAYOUT_COMPACT;
     assert(receiver_settings_save(&prefs) == RECEIVER_SETTINGS_OK);
     expect_preferences(prefs.zone, false, false);
+    assert(receiver_settings_load(&loaded) == RECEIVER_SETTINGS_OK);
+    assert(!loaded.force_vga && loaded.games_layout == RECEIVER_GAMES_LAYOUT_COMPACT);
     prefs.checkpoint = true;
     prefs.ntp_enabled = true;
+    prefs.games_layout = RECEIVER_GAMES_LAYOUT_LIST;
     assert(receiver_settings_save(&prefs) == RECEIVER_SETTINGS_OK);
     expect_preferences(prefs.zone, true, true);
 
     /* Legacy v3 records saved with byte 2 (removed skip-prompt mode) load as
        enabled and remain updatable without locking the settings slot. */
     record = flash + START + count_allocated() * BLOCK;
+    record[2 + 8] = 3;
+    record[2 + 57] = 0xff;
     record[2 + 59] = 2;
     put16(record + 62, crc16(record, 62));
     expect_preferences(prefs.zone, true, true);
@@ -436,11 +466,24 @@ static void test_preference_upgrade(void) {
     put16(record + 62, crc16(record, 62));
     writes = write_calls;
     assert(receiver_settings_load(&prefs) == RECEIVER_SETTINGS_INVALID);
-    assert(prefs.zone == 0 && prefs.checkpoint && prefs.ntp_enabled);
+    assert(prefs.zone == 0 && prefs.checkpoint && prefs.ntp_enabled &&
+           !prefs.force_vga && prefs.games_layout == RECEIVER_GAMES_LAYOUT_LIST);
     assert(receiver_settings_save(&prefs) == RECEIVER_SETTINGS_INVALID && write_calls == writes);
 
     record[2 + 59] = 1;
     record[2 + 58] = 2;
+    put16(record + 62, crc16(record, 62));
+    assert(receiver_settings_load(&prefs) == RECEIVER_SETTINGS_INVALID);
+    assert(receiver_settings_save(&prefs) == RECEIVER_SETTINGS_INVALID && write_calls == writes);
+
+    /* Reject out-of-range v4 options (layout=3 or reserved bits). */
+    record[2 + 58] = 1;
+    record[2 + 57] = 0x06;
+    put16(record + 62, crc16(record, 62));
+    assert(receiver_settings_load(&prefs) == RECEIVER_SETTINGS_INVALID);
+    assert(receiver_settings_save(&prefs) == RECEIVER_SETTINGS_INVALID && write_calls == writes);
+
+    record[2 + 57] = 0x08;
     put16(record + 62, crc16(record, 62));
     assert(receiver_settings_load(&prefs) == RECEIVER_SETTINGS_INVALID);
     assert(receiver_settings_save(&prefs) == RECEIVER_SETTINGS_INVALID && write_calls == writes);

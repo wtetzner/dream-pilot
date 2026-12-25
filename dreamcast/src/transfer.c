@@ -485,21 +485,76 @@ static void handle_file_request(struct connection *connection, const uint8_t *he
 
 enum { MAX_GAME_LIST_SIZE = 4 * 1024 * 1024 };
 
-static size_t game_list_size(const struct gdemu_game *games, size_t count, bool metadata) {
+enum game_list_version {
+    GAME_LIST_V1 = 1,
+    GAME_LIST_V2 = 2,
+    GAME_LIST_V3 = 3,
+    GAME_LIST_V4 = 4,
+};
+
+static void format_flat_disc_title(const struct gdemu_game *game, size_t disc_index,
+                                   char *out, size_t out_size) {
+    if(gdemu_game_disc_count(game) <= 1) {
+        snprintf(out, out_size, "%s", game->title);
+        return;
+    }
+    const char *dl = gdemu_game_disc_label(game, disc_index);
+    if(dl)
+        snprintf(out, out_size, "%s (%s)", game->title, dl);
+    else
+        snprintf(out, out_size, "%s (Disc %u)", game->title,
+                 (unsigned)gdemu_game_disc_number(game, disc_index));
+}
+
+static size_t game_list_size(const struct gdemu_game *games, size_t count,
+                             enum game_list_version version) {
     size_t size = 0;
     for(size_t i = 0; i < count; ++i) {
         const struct gdemu_game *game = &games[i];
-        size += 4 + strlen(game->title);
-        if(metadata) {
-            size += 3;
+        size_t dc = gdemu_game_disc_count(game);
+        if(version == GAME_LIST_V3 || version == GAME_LIST_V4) {
+            size += 2 + strlen(game->title);
+            size += 2 + strlen(game->product_id);
+            size += 2 + strlen(game->region);
+            if(version == GAME_LIST_V4) {
+                size += 2 + strlen(game->version);
+                size += 2 + strlen(game->release_date);
+                size += 2 + strlen(game->maker);
+                size += 4; /* peripherals bitmask (0xFFFFFFFF if unknown) */
+            }
+            size += 1 + 2; /* flags + collection_count */
             for(size_t j = 0; j < game->collection_count; ++j) {
                 size += 2 + strlen(gdemu_collection_name(game->collections[j]));
                 if(size > MAX_GAME_LIST_SIZE)
                     return SIZE_MAX;
             }
+            size += 1; /* disc_count */
+            for(size_t d = 0; d < dc; ++d) {
+                const char *lbl = gdemu_game_disc_label(game, d);
+                size += 2 + 1 + 2 + (lbl ? strlen(lbl) : 0);
+                if(size > MAX_GAME_LIST_SIZE)
+                    return SIZE_MAX;
+            }
+            if(size > MAX_GAME_LIST_SIZE)
+                return SIZE_MAX;
+            continue;
         }
-        if(size > MAX_GAME_LIST_SIZE)
-            return SIZE_MAX;
+        /* V1 (GDML) and V2 (GDM2) emit one flat entry per disc for backward compatibility. */
+        for(size_t d = 0; d < dc; ++d) {
+            char flat[GDEMU_TITLE_SIZE + GDEMU_DISC_LABEL_SIZE + 8];
+            format_flat_disc_title(game, d, flat, sizeof(flat));
+            size += 4 + strlen(flat);
+            if(version == GAME_LIST_V2) {
+                size += 3;
+                for(size_t j = 0; j < game->collection_count; ++j) {
+                    size += 2 + strlen(gdemu_collection_name(game->collections[j]));
+                    if(size > MAX_GAME_LIST_SIZE)
+                        return SIZE_MAX;
+                }
+            }
+            if(size > MAX_GAME_LIST_SIZE)
+                return SIZE_MAX;
+        }
     }
     return size;
 }
@@ -524,15 +579,17 @@ static void append_u32(uint8_t **p, uint32_t value) {
 static bool has_ipv4(const netif_t *nic);
 
 static void append_string(uint8_t **p, const char *text) {
-    size_t length = strlen(text);
+    size_t length = text ? strlen(text) : 0;
     append_u16(p, (uint16_t)length);
-    memcpy(*p, text, length);
+    if(length)
+        memcpy(*p, text, length);
     *p += length;
 }
 
 /* GDML preserves the original slot/title format. GDM2 appends a favorite
-   byte and collection names. The catalog remains cached across disc changes. */
-static void handle_game_list(struct connection *connection, bool metadata) {
+   byte and collection names. GDM3 returns grouped multi-disc entries with
+   product_id, region, cover flag, and per-disc slots/labels. */
+static void handle_game_list(struct connection *connection, enum game_list_version version) {
     if(!gdemu_available()) {
         reply(connection, false, "GDEMU not detected.");
         return;
@@ -545,7 +602,7 @@ static void handle_game_list(struct connection *connection, bool metadata) {
 
     size_t count;
     const struct gdemu_game *games = gdemu_games(&count);
-    size_t size = game_list_size(games, count, metadata);
+    size_t size = game_list_size(games, count, version);
     if(size == SIZE_MAX) {
         reply(connection, false, "Game catalog response too large.");
         return;
@@ -558,13 +615,48 @@ static void handle_game_list(struct connection *connection, bool metadata) {
     uint8_t *next = payload;
     for(size_t i = 0; i < count; ++i) {
         const struct gdemu_game *game = &games[i];
-        append_u16(&next, game->slot);
-        append_string(&next, game->title);
-        if(metadata) {
-            *next++ = game->favorite ? 1 : 0;
+        size_t dc = gdemu_game_disc_count(game);
+        if(version == GAME_LIST_V3 || version == GAME_LIST_V4) {
+            append_string(&next, game->title);
+            append_string(&next, game->product_id);
+            append_string(&next, game->region);
+            if(version == GAME_LIST_V4) {
+                append_string(&next, game->version);
+                append_string(&next, game->release_date);
+                append_string(&next, game->maker);
+                append_u32(&next, game->has_peripherals ? game->peripherals : UINT32_MAX);
+                uint8_t flags = (uint8_t)((game->favorite ? 1u : 0u) |
+                                          (game->has_cover ? 2u : 0u) |
+                                          (((uint32_t)game->vga & 3u) << 2) |
+                                          (game->wince ? 16u : 0u) |
+                                          (((uint32_t)game->force_vga & 3u) << 5));
+                *next++ = flags;
+            }
+            else {
+                *next++ = (uint8_t)((game->favorite ? 1u : 0u) | (game->has_cover ? 2u : 0u));
+            }
             append_u16(&next, (uint16_t)game->collection_count);
             for(size_t j = 0; j < game->collection_count; ++j)
                 append_string(&next, gdemu_collection_name(game->collections[j]));
+            *next++ = (uint8_t)dc;
+            for(size_t d = 0; d < dc; ++d) {
+                append_u16(&next, gdemu_game_disc_slot(game, d));
+                *next++ = gdemu_game_disc_number(game, d);
+                append_string(&next, gdemu_game_disc_label(game, d));
+            }
+            continue;
+        }
+        for(size_t d = 0; d < dc; ++d) {
+            char flat[GDEMU_TITLE_SIZE + GDEMU_DISC_LABEL_SIZE + 8];
+            format_flat_disc_title(game, d, flat, sizeof(flat));
+            append_u16(&next, gdemu_game_disc_slot(game, d));
+            append_string(&next, flat);
+            if(version == GAME_LIST_V2) {
+                *next++ = game->favorite ? 1 : 0;
+                append_u16(&next, (uint16_t)game->collection_count);
+                for(size_t j = 0; j < game->collection_count; ++j)
+                    append_string(&next, gdemu_collection_name(game->collections[j]));
+            }
         }
     }
     char status[64];
@@ -578,6 +670,49 @@ static void handle_game_list(struct connection *connection, bool metadata) {
     free(payload);
 }
 
+static void handle_game_cover(struct connection *connection, const uint8_t header[HEADER_SIZE]) {
+    const uint8_t padding[HEADER_SIZE - REQUEST_TAG_SIZE - 2] = {0};
+    if(memcmp(header + REQUEST_TAG_SIZE + 2, padding, sizeof(padding)) != 0) {
+        reply(connection, false, "Invalid or incomplete cover request.");
+        return;
+    }
+    if(!gdemu_available()) {
+        reply(connection, false, "GDEMU not detected.");
+        return;
+    }
+    const char *error = gdemu_catalog_error();
+    if(error) {
+        reply(connection, false, error);
+        return;
+    }
+    unsigned index = ((unsigned)header[REQUEST_TAG_SIZE] << 8) | header[REQUEST_TAG_SIZE + 1];
+    size_t count;
+    const struct gdemu_game *games = gdemu_games(&count);
+    if(index >= count || !games[index].has_cover) {
+        reply(connection, false, "No cover art available for that game.");
+        return;
+    }
+    uint8_t *vq = malloc(GDEMU_COVER_VQ_BYTES);
+    if(!vq) {
+        reply(connection, false, "Not enough memory to read cover art.");
+        return;
+    }
+    if(!gdemu_read_cover_vq(index, vq)) {
+        free(vq);
+        reply(connection, false, "Could not read cover art from the menu disc.");
+        return;
+    }
+    char status[64];
+    snprintf(status, sizeof(status), "OK %u %08x\n", (unsigned)GDEMU_COVER_VQ_BYTES,
+             (unsigned)crc32(vq, GDEMU_COVER_VQ_BYTES));
+    uint64_t deadline = timer_ms_gettime64() + connection->transfer_ms +
+                        (connection->transfer_ms == TRANSFER_MS ? 0 : GDEMU_COVER_VQ_BYTES / 2);
+    if(!send_exact(connection, status, strlen(status), deadline, false) ||
+       !send_exact(connection, vq, GDEMU_COVER_VQ_BYTES, deadline, true))
+        set_status("Cover art transfer incomplete or timed out");
+    free(vq);
+}
+
 /* A launch must be the only request in progress (or no request for a local
    launch). Block new requests before mounting the target disc. */
 static const char *reserve_launch(unsigned slot, bool remote) {
@@ -588,15 +723,8 @@ static const char *reserve_launch(unsigned slot, bool remote) {
     if(dcload_type != DCLOAD_TYPE_NONE)
         return "Boot DreamPilot from a disc image before launching games.";
 
-    size_t count;
-    const struct gdemu_game *games = gdemu_games(&count);
-    if(!gdemu_catalog_error() && slot != 1) {
-        size_t i = 0;
-        while(i < count && games[i].slot != slot)
-            ++i;
-        if(i == count)
-            return "No game at that GDEMU slot in the catalog.";
-    }
+    if(!gdemu_catalog_error() && slot != 1 && !gdemu_has_slot((uint16_t)slot))
+        return "No game at that GDEMU slot in the catalog.";
 
     mutex_lock(&request_lock);
     if(launch_slot || local_vmu_pending || active_requests != (unsigned)remote) {
@@ -620,12 +748,27 @@ static void cancel_launch(const char *message) {
     mutex_unlock(&request_lock);
 }
 
+static bool resolve_force_vga(unsigned slot, uint8_t vga_override) {
+    if(vga_override == GDEMU_FORCE_VGA_ON)
+        return true;
+    if(vga_override == GDEMU_FORCE_VGA_OFF)
+        return false;
+    const struct gdemu_game *game = gdemu_game_for_slot((uint16_t)slot);
+    if(game && game->force_vga == GDEMU_FORCE_VGA_ON)
+        return true;
+    if(game && game->force_vga == GDEMU_FORCE_VGA_OFF)
+        return false;
+    return receiver_clock_force_vga_enabled();
+}
+
 /* The caller reserves the launch before starting disc preparation. Local
    launches use a worker so the receiver can animate its progress dialog. */
-static const char *prepare_launch(unsigned slot, char *message, size_t message_size) {
+static const char *prepare_launch(unsigned slot, uint8_t vga_override,
+                                  char *message, size_t message_size) {
     const char *error = gdemu_mount(slot, message, message_size, set_status);
     if(!error)
-        error = disc_boot_prepare(message, message_size, set_status);
+        error = disc_boot_prepare(resolve_force_vga(slot, vga_override),
+                                  message, message_size, set_status);
     if(error)
         cancel_launch(error);
     return error;
@@ -642,10 +785,16 @@ static void finish_launch(bool acknowledged) {
     mutex_unlock(&request_lock);
 }
 
+struct local_launch_args {
+    unsigned slot;
+    uint8_t vga_override;
+};
+static struct local_launch_args pending_local_launch;
+
 static void *prepare_local_launch(void *arg) {
-    unsigned slot = (unsigned)(uintptr_t)arg;
+    const struct local_launch_args *launch = arg;
     char message[128];
-    if(!prepare_launch(slot, message, sizeof(message)))
+    if(!prepare_launch(launch->slot, launch->vga_override, message, sizeof(message)))
         finish_launch(true);
     return NULL;
 }
@@ -661,7 +810,32 @@ static void handle_game_launch(struct connection *connection, uint64_t deadline)
     char error_message[128];
     const char *error = reserve_launch(slot, true);
     if(!error)
-        error = prepare_launch(slot, error_message, sizeof(error_message));
+        error = prepare_launch(slot, GDEMU_FORCE_VGA_DEFAULT, error_message, sizeof(error_message));
+    if(error) {
+        reply(connection, false, error);
+        return;
+    }
+    char message[64];
+    snprintf(message, sizeof(message), "Launching GDEMU slot %u.", slot);
+    finish_launch(reply(connection, true, message));
+}
+
+static bool all_zero(const uint8_t *bytes, size_t count);
+
+static void handle_game_launch_ext(struct connection *connection, uint8_t header[HEADER_SIZE],
+                                   uint64_t deadline) {
+    if(!receive_exact(connection, header + REQUEST_TAG_SIZE, HEADER_SIZE - REQUEST_TAG_SIZE, deadline) ||
+       header[6] > GDEMU_FORCE_VGA_ON || !all_zero(header + 7, HEADER_SIZE - 7) ||
+       (connection->serial && connection->serial->remaining)) {
+        reply(connection, false, "Invalid or incomplete GDEMU launch request.");
+        return;
+    }
+    unsigned slot = ((unsigned)header[4] << 8) | header[5];
+    uint8_t vga_override = header[6];
+    char error_message[128];
+    const char *error = reserve_launch(slot, true);
+    if(!error)
+        error = prepare_launch(slot, vga_override, error_message, sizeof(error_message));
     if(error) {
         reply(connection, false, error);
         return;
@@ -710,6 +884,32 @@ static void select_clock_ntp(bool enabled) {
         snprintf(message, sizeof(message), "Clock sync set to %s for this session. %s",
                  enabled ? "NTP" : "manual", receiver_settings_error(result));
     set_status(message);
+}
+
+static volatile int pending_ui_games_layout = -1;
+
+static bool select_force_vga(bool enabled, char *message, size_t message_size) {
+    enum receiver_settings_status result = receiver_clock_set_force_vga(enabled);
+    const char *state = enabled ? "enabled" : "disabled";
+    if(result == RECEIVER_SETTINGS_OK)
+        snprintf(message, message_size, "Force VGA %s and saved.", state);
+    else
+        snprintf(message, message_size, "Force VGA %s for this session. %s",
+                 state, receiver_settings_error(result));
+    set_status(message);
+    return result == RECEIVER_SETTINGS_OK;
+}
+
+static bool select_games_layout(uint8_t layout, char *message, size_t message_size) {
+    enum receiver_settings_status result = receiver_clock_set_games_layout(layout);
+    const char *name = receiver_ui_layout_name(layout);
+    if(result == RECEIVER_SETTINGS_OK)
+        snprintf(message, message_size, "Default games view set to %s and saved.", name);
+    else
+        snprintf(message, message_size, "Default games view set to %s for this session. %s",
+                 name, receiver_settings_error(result));
+    set_status(message);
+    return result == RECEIVER_SETTINGS_OK;
 }
 
 static void apply_manual_clock(const struct receiver_clock_time *local) {
@@ -1092,13 +1292,16 @@ static void format_system_state(char *out, size_t size) {
     int written = snprintf(out, size,
              "id=%s net=%s net_ready=%u waiting_dial=%u modem_conn=%u ip=%s "
              "serial=%s gdemu=%u ntp=%u clock=%s time=%s zone=%s cp=%s "
-             "cp_status=%s bios=%u lang=%u stereo=%u autostart=%u",
+             "cp_status=%s bios=%u lang=%u stereo=%u autostart=%u "
+             "vga_cable=%u force_vga=%u games_view=%u",
              id_hex, net_kind, net_ready ? 1u : 0u, waiting_dial ? 1u : 0u,
              modem_conn ? 1u : 0u, ip, serial_kind, gdemu_available() ? 1u : 0u,
              clock_snap.ntp_enabled ? 1u : 0u, clock_kind, time_buf,
              zone ? zone : "UTC", clock_snap.checkpoint ? "on" : "off",
              cp_status, sys_avail ? 1u : 0u, sys_avail ? sys.language : 0u,
-             sys_avail && sys.stereo ? 1u : 0u, sys_avail && sys.autostart ? 1u : 0u);
+             sys_avail && sys.stereo ? 1u : 0u, sys_avail && sys.autostart ? 1u : 0u,
+             vid_check_cable() == CT_VGA ? 1u : 0u,
+             clock_snap.force_vga ? 1u : 0u, (unsigned)clock_snap.games_layout);
     if(written < 0 || (size_t)written >= size)
         return;
     size_t pos = (size_t)written;
@@ -1310,6 +1513,35 @@ static void handle_system_request(struct connection *connection, uint8_t header[
         set_status("Returning to Dreamcast BIOS...");
         mutex_unlock(&request_lock);
         reply(connection, true, "Exiting to Dreamcast BIOS.");
+        return;
+    }
+    if(sub == 9) {
+        if(header[5] > 1 || !all_zero(header + 6, HEADER_SIZE - 6)) {
+            reply(connection, false, "Invalid Force VGA request.");
+            return;
+        }
+        bool ok = select_force_vga(header[5] == 1, message, sizeof(message));
+        if(!ok) {
+            reply(connection, false, message);
+            return;
+        }
+        format_system_state(state, sizeof(state));
+        reply(connection, true, state);
+        return;
+    }
+    if(sub == 10) {
+        if(header[5] >= RECEIVER_GAMES_LAYOUT_COUNT || !all_zero(header + 6, HEADER_SIZE - 6)) {
+            reply(connection, false, "Invalid default games view request.");
+            return;
+        }
+        bool ok = select_games_layout(header[5], message, sizeof(message));
+        if(!ok) {
+            reply(connection, false, message);
+            return;
+        }
+        pending_ui_games_layout = (int)header[5];
+        format_system_state(state, sizeof(state));
+        reply(connection, true, state);
         return;
     }
     reply(connection, false, "Unsupported system request.");
@@ -1717,6 +1949,39 @@ static void handle_request_body(struct connection *connection, uint8_t header[HE
         handle_appearance_request(connection, header, deadline);
         return;
     }
+    if(!memcmp(header, "GDM4", REQUEST_TAG_SIZE)) {
+        const uint8_t padding[HEADER_SIZE - REQUEST_TAG_SIZE] = {0};
+        if(!receive_exact(connection, header + REQUEST_TAG_SIZE, sizeof(padding), deadline) ||
+           memcmp(header + REQUEST_TAG_SIZE, padding, sizeof(padding))) {
+            reply(connection, false, "Invalid or incomplete game catalog request.");
+            return;
+        }
+        handle_game_list(connection, GAME_LIST_V4);
+        return;
+    }
+    if(!memcmp(header, "GDM3", REQUEST_TAG_SIZE)) {
+        const uint8_t padding[HEADER_SIZE - REQUEST_TAG_SIZE] = {0};
+        if(!receive_exact(connection, header + REQUEST_TAG_SIZE, sizeof(padding), deadline) ||
+           memcmp(header + REQUEST_TAG_SIZE, padding, sizeof(padding))) {
+            reply(connection, false, "Invalid or incomplete game catalog request.");
+            return;
+        }
+        handle_game_list(connection, GAME_LIST_V3);
+        return;
+    }
+    if(!memcmp(header, "GDMX", REQUEST_TAG_SIZE)) {
+        handle_game_launch_ext(connection, header, deadline);
+        return;
+    }
+    if(!memcmp(header, "GDMA", REQUEST_TAG_SIZE)) {
+        if(!receive_exact(connection, header + REQUEST_TAG_SIZE,
+                          HEADER_SIZE - REQUEST_TAG_SIZE, deadline)) {
+            reply(connection, false, "Invalid or incomplete cover request.");
+            return;
+        }
+        handle_game_cover(connection, header);
+        return;
+    }
     if(!memcmp(header, "GDM2", REQUEST_TAG_SIZE)) {
         /* Older receivers interpret unknown tags as uploads. Padding the
            request to that header's length lets them reject it immediately,
@@ -1727,11 +1992,11 @@ static void handle_request_body(struct connection *connection, uint8_t header[HE
             reply(connection, false, "Invalid or incomplete game catalog request.");
             return;
         }
-        handle_game_list(connection, true);
+        handle_game_list(connection, GAME_LIST_V2);
         return;
     }
     if(!memcmp(header, "GDML", REQUEST_TAG_SIZE)) {
-        handle_game_list(connection, false);
+        handle_game_list(connection, GAME_LIST_V1);
         return;
     }
     if(!memcmp(header, "GDMB", REQUEST_TAG_SIZE)) {
@@ -2259,6 +2524,11 @@ static void build_ui_snapshot(struct receiver_ui_snapshot *snapshot,
     snapshot->checkpoint = clock_snap.checkpoint;
     snapshot->checkpoint_saved = clock_snap.checkpoint_saved;
     snapshot->checkpoint_status = clock_snap.checkpoint_status;
+    snapshot->vga_cable = vid_check_cable() == CT_VGA;
+    snapshot->force_vga = clock_snap.force_vga;
+    snapshot->force_vga_saved = clock_snap.force_vga_saved;
+    snapshot->default_games_layout = clock_snap.games_layout;
+    snapshot->default_games_layout_saved = clock_snap.games_layout_saved;
     mutex_lock(&settings_lock);
     snapshot->system_settings_available = system_settings_available;
     snapshot->system_settings = system_settings;
@@ -2271,16 +2541,63 @@ static void build_ui_snapshot(struct receiver_ui_snapshot *snapshot,
     snapshot->keyboard_connected = maple_enum_type(0, MAPLE_FUNC_KEYBOARD) != NULL;
 }
 
+static void attach_ui_cover(const struct receiver_ui *ui,
+                            struct receiver_ui_snapshot *snapshot) {
+    static bool loaded;
+    static size_t loaded_index;
+    static uint8_t loaded_vq[GDEMU_COVER_VQ_BYTES];
+
+    size_t count;
+    const struct gdemu_game *games = gdemu_games(&count);
+    if(ui->games_layout == RECEIVER_GAMES_LAYOUT_GRID) {
+        uint16_t visible_ids[RECEIVER_UI_GRID_VISIBLE];
+        size_t n = receiver_ui_visible_grid_games(ui, visible_ids);
+        static uint8_t scratch_vq[GDEMU_COVER_VQ_BYTES];
+        for(size_t i = 0; i < n; ++i) {
+            size_t gidx = visible_ids[i];
+            if(gidx >= count || !games[gidx].has_cover)
+                continue;
+            bool cached = gdemu_cached_cover_vq(gidx, scratch_vq);
+            if(!cached && !snapshot->launch_slot)
+                cached = gdemu_read_cover_vq(gidx, scratch_vq);
+            if(cached) {
+                snapshot->grid_cover_mask |= (uint8_t)(1u << i);
+                snapshot->grid_cover_indices[i] = (uint16_t)gidx;
+            }
+        }
+        return;
+    }
+
+    size_t sel;
+    if(!receiver_ui_selected_game(ui, &sel))
+        return;
+    if(sel >= count || !games[sel].has_cover)
+        return;
+    if(!loaded || loaded_index != sel) {
+        if(snapshot->launch_slot)
+            return;
+        if(!gdemu_read_cover_vq(sel, loaded_vq))
+            return;
+        loaded = true;
+        loaded_index = sel;
+    }
+    snapshot->has_game_cover = true;
+    snapshot->game_cover_index = (uint16_t)loaded_index;
+    memcpy(snapshot->game_cover_vq, loaded_vq, GDEMU_COVER_VQ_BYTES);
+}
+
 static struct receiver_ui_event poll_keyboard(struct receiver_ui *ui, bool busy) {
     struct receiver_ui_event result = {0};
+    bool allow_text = ui->tab == UI_TAB_SYSTEM && ui->system_view == UI_SYSTEM_TEXT_EDIT;
+    bool allow_games = ui->tab == UI_TAB_GAMES &&
+                       (ui->games_view == UI_GAMES_LIST || ui->games_view == UI_GAMES_COLLECTION);
     maple_device_t *device;
     for(int index = 0; (device = maple_enum_type(index, MAPLE_FUNC_KEYBOARD)); ++index) {
         const kbd_state_t *state = kbd_get_state(device);
         kbd_region_t region = state ? state->region : KBD_REGION_US;
         int raw;
         while((raw = kbd_queue_pop(device, false)) != KBD_QUEUE_END) {
-            if(result.action != UI_ACTION_NONE ||
-               ui->tab != UI_TAB_SYSTEM || ui->system_view != UI_SYSTEM_TEXT_EDIT)
+            if(result.action != UI_ACTION_NONE || (!allow_text && !allow_games))
                 continue;
             kbd_key_t key = (kbd_key_t)(raw & 0xff);
             kbd_mods_t mods = {.raw = (uint8_t)((raw >> 8) & 0xff)};
@@ -2396,8 +2713,14 @@ int main(void) {
     unsigned cursor = 0;
     static struct receiver_ui ui;
     receiver_ui_init(&ui, gdemu_available(), gdemu_native_catalog(), waiting_to_dial);
+    receiver_ui_set_games_layout(&ui, receiver_clock_games_layout());
     static struct receiver_ui_snapshot snapshot;
     for(;;) {
+        int remote_layout = pending_ui_games_layout;
+        if(remote_layout >= 0) {
+            pending_ui_games_layout = -1;
+            receiver_ui_set_games_layout(&ui, (uint8_t)remote_layout);
+        }
         complete_local_vmu(&ui);
         mutex_lock(&request_lock);
         bool ready_to_launch = launch_pending && active_requests == 0;
@@ -2443,7 +2766,9 @@ int main(void) {
                 /* Draw immediately, even if the drive returns an error quickly. */
                 build_ui_snapshot(&snapshot, ethernet, modem, waiting_to_dial, serial);
                 receiver_ui_draw(&ui, &snapshot);
-                if(!thd_create(true, prepare_local_launch, (void *)(uintptr_t)event.slot))
+                pending_local_launch.slot = event.slot;
+                pending_local_launch.vga_override = event.vga_override;
+                if(!thd_create(true, prepare_local_launch, &pending_local_launch))
                     cancel_launch("Could not start disc preparation. Retry.");
             }
         }
@@ -2487,6 +2812,14 @@ int main(void) {
             apply_console_name(event.text);
         else if(event.action == UI_ACTION_HOSTNAME)
             apply_hostname(event.text);
+        else if(event.action == UI_ACTION_FORCE_VGA) {
+            char message[128];
+            select_force_vga(event.slot != 0, message, sizeof(message));
+        }
+        else if(event.action == UI_ACTION_GAMES_LAYOUT) {
+            char message[128];
+            select_games_layout((uint8_t)event.slot, message, sizeof(message));
+        }
         else if(event.action == UI_ACTION_EXIT_BIOS)
             exit_to_bios();
         else if(event.action == UI_ACTION_DIAL && waiting_to_dial) {
@@ -2505,6 +2838,7 @@ int main(void) {
             scan_changed_slot(&cursor);
 
         build_ui_snapshot(&snapshot, ethernet, modem, waiting_to_dial, serial);
+        attach_ui_cover(&ui, &snapshot);
         receiver_ui_draw(&ui, &snapshot);
         /* Poll rapidly enough to display icons with the shortest VMS frame
            delay. The renderer still waits for vblank before presenting. */

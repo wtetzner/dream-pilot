@@ -185,11 +185,11 @@ static void star(int x, int y, uint16_t color) {
 }
 
 static void draw_filters(const struct receiver_ui *ui) {
-    const size_t count = UI_FILTER_COLLECTION + gdemu_collection_count();
+    const size_t count = receiver_ui_filter_count();
     const int x = LEFT;
     const int w = RIGHT - LEFT;
     card(x, 114, w, 278, false);
-    text_at(x + 14, 120, w - 28, UI_FONT_BODY, primary, "Collections");
+    text_at(x + 14, 120, w - 28, UI_FONT_BODY, primary, "Filter & Collections");
     box(x + 8, 147, w - 16, 1, border);
 
     for(size_t row = 0; row < RECEIVER_UI_FILTER_ROWS && ui->filter_scroll + row < count; ++row) {
@@ -200,103 +200,663 @@ static void draw_filters(const struct receiver_ui *ui) {
             rounded_box(x + 6, y, w - 22, 27, selection);
             box(x + 6, y + 4, 3, 19, accent);
         }
-        text_at(x + 16, y + 1, w - 134, UI_FONT_BODY, active ? primary : muted,
+        text_at(x + 16, y + 1, w - 180, UI_FONT_BODY, active ? primary : muted,
                 receiver_ui_filter_name(index));
+        char count_buf[32];
+        size_t matches = receiver_ui_filter_game_count(index);
         if(index == ui->filter)
-            text_right(RIGHT - 104, y + 3, 76, UI_FONT_SMALL, accent, "Current");
+            snprintf(count_buf, sizeof(count_buf), "Current · %u", (unsigned)matches);
+        else
+            snprintf(count_buf, sizeof(count_buf), "%u", (unsigned)matches);
+        text_right(RIGHT - 154, y + 3, 126, UI_FONT_SMALL,
+                   index == ui->filter ? accent : muted, count_buf);
     }
     scrollbar(RIGHT - 11, 151, 231, ui->filter_scroll, count, RECEIVER_UI_FILTER_ROWS);
 }
 
-static void game_details(const struct gdemu_game *game) {
-    const int x = 402, w = RIGHT - x;
-    card(x, 114, w, 278, false);
-    text_at(x + 13, 123, w - 26, UI_FONT_SMALL, muted, "SELECTED GAME");
-    if(!game) {
-        text_wrap(x + 13, 168, w - 26, 3, UI_FONT_BODY, muted, "No game selected");
-        return;
-    }
-    unsigned rows = text_wrap(x + 13, 149, w - 26, 5, UI_FONT_BODY, primary, game->title);
-    int y = 149 + (int)rows * 22 + 12;
-    char slot[24];
-    snprintf(slot, sizeof(slot), "SD slot %02u", (unsigned)game->slot);
-    text_at(x + 13, y, w - 26, UI_FONT_SMALL, muted, slot);
-    if(game->favorite) {
-        star(x + 14, y + 24, amber);
-        text_at(x + 33, y + 19, w - 44, UI_FONT_SMALL, amber, "Favorite");
-        y += 21;
-    }
-
-    y += 30;
-    if(game->collection_count) {
-        box(x + 13, y - 5, w - 26, 1, border);
-        text_at(x + 13, y, w - 26, UI_FONT_SMALL, muted, "Collections");
-        y += 22;
-        for(size_t i = 0; i < game->collection_count && y + 20 <= 385; ++i) {
-            char more[25];
-            size_t remaining = game->collection_count - i;
-            const char *name = gdemu_collection_name(game->collections[i]);
-            if(remaining > 1 && y + 40 > 385) {
-                snprintf(more, sizeof(more), "+%u more", (unsigned)remaining);
-                name = more;
-            }
-            text_at(x + 13, y, w - 26, UI_FONT_SMALL, primary, name);
-            y += 19;
+static void draw_cover_vq(int x, int y, const uint8_t vq[GDEMU_COVER_VQ_BYTES]) {
+    const uint8_t *cb = vq;
+    const uint8_t *idx = vq + GDEMU_COVER_VQ_CODEBOOK_BYTES;
+    const int half = (int)(GDEMU_COVER_SIZE / 2);
+    for(int by = 0; by < half; ++by) {
+        uint16_t *row0 = framebuffer + (y + by * 2) * WIDTH + x;
+        uint16_t *row1 = row0 + WIDTH;
+        const uint8_t *irow = idx + by * half;
+        for(int bx = 0; bx < half; ++bx) {
+            const uint8_t *e = cb + (size_t)irow[bx] * 8u;
+            row0[bx * 2] = (uint16_t)(e[0] | ((uint16_t)e[1] << 8));
+            row0[bx * 2 + 1] = (uint16_t)(e[2] | ((uint16_t)e[3] << 8));
+            row1[bx * 2] = (uint16_t)(e[4] | ((uint16_t)e[5] << 8));
+            row1[bx * 2 + 1] = (uint16_t)(e[6] | ((uint16_t)e[7] << 8));
         }
     }
 }
 
-static void draw_games(const struct receiver_ui *ui) {
+/* Box-filter each 2x2 VQ codebook block to render an 80x80 cover thumbnail directly. */
+static void draw_cover_vq_80(int x, int y, const uint8_t vq[GDEMU_COVER_VQ_BYTES]) {
+    const uint8_t *cb = vq;
+    const uint8_t *idx = vq + GDEMU_COVER_VQ_CODEBOOK_BYTES;
+    uint16_t lut[256];
+    for(unsigned i = 0; i < 256; ++i) {
+        const uint8_t *e = cb + (size_t)i * 8u;
+        unsigned r = 0, g = 0, b = 0;
+        for(unsigned k = 0; k < 4; ++k) {
+            uint16_t p = (uint16_t)(e[k * 2] | ((uint16_t)e[k * 2 + 1] << 8));
+            r += (p >> 11) & 31u;
+            g += (p >> 5) & 63u;
+            b += p & 31u;
+        }
+        lut[i] = (uint16_t)(((r >> 2) << 11) | ((g >> 2) << 5) | (b >> 2));
+    }
+    const int half = (int)(GDEMU_COVER_SIZE / 2);
+    for(int by = 0; by < half; ++by) {
+        uint16_t *dst = framebuffer + (y + by) * WIDTH + x;
+        const uint8_t *irow = idx + by * half;
+        for(int bx = 0; bx < half; ++bx)
+            dst[bx] = lut[irow[bx]];
+    }
+}
+
+static void format_game_meta(const struct gdemu_game *game, char *buf, size_t size) {
+    size_t dc = gdemu_game_disc_count(game);
+    size_t pos = 0;
+    if(dc > 1) {
+        uint16_t first = gdemu_game_disc_slot(game, 0);
+        uint16_t last = gdemu_game_disc_slot(game, dc - 1);
+        pos += (size_t)snprintf(buf + pos, size - pos, "SD %02u-%02u · %uD",
+                                (unsigned)first, (unsigned)last, (unsigned)dc);
+    }
+    else {
+        pos += (size_t)snprintf(buf + pos, size - pos, "SD %02u", (unsigned)game->slot);
+    }
+    if(game->region[0] && pos < size)
+        pos += (size_t)snprintf(buf + pos, size - pos, " · %s", game->region);
+    if(game->release_date[0] && pos < size)
+        pos += (size_t)snprintf(buf + pos, size - pos, " · %.4s", game->release_date);
+    if(game->version[0] && pos < size)
+        pos += (size_t)snprintf(buf + pos, size - pos, " · %s", game->version);
+}
+
+static void format_game_peripherals(uint32_t mask, char *buf, size_t size) {
+    static const struct { uint32_t bit; const char *name; } items[] = {
+        {GDEMU_PERIPH_VMU, "VMU"},
+        {GDEMU_PERIPH_JUMP_PACK, "Jump Pack"},
+        {GDEMU_PERIPH_MIC, "Mic"},
+        {GDEMU_PERIPH_KEYBOARD, "Keyboard"},
+        {GDEMU_PERIPH_MOUSE, "Mouse"},
+        {GDEMU_PERIPH_GUN, "Light Gun"},
+    };
+    buf[0] = '\0';
+    size_t pos = 0;
+    for(size_t i = 0; i < sizeof(items) / sizeof(items[0]); ++i) {
+        if((mask & items[i].bit) && pos + 2 < size)
+            pos += (size_t)snprintf(buf + pos, size - pos, "%s%s",
+                                    pos ? ", " : "", items[i].name);
+    }
+}
+
+static const char *game_video_badge(const struct gdemu_game *game, uint16_t *color_out) {
+    if(game->wince) {
+        if(color_out) *color_out = amber;
+        return game->vga == GDEMU_VGA_NO ? "WinCE/No VGA" : "WinCE";
+    }
+    if(game->vga == GDEMU_VGA_NO) {
+        if(color_out) *color_out = amber;
+        return "No VGA";
+    }
+    if(game->vga == GDEMU_VGA_YES) {
+        if(color_out) *color_out = green;
+        return "VGA";
+    }
+    if(color_out) *color_out = muted;
+    return NULL;
+}
+
+static void game_details(const struct gdemu_game *game, size_t game_index,
+                         const struct receiver_ui_snapshot *snapshot) {
+    const int x = 390, w = RIGHT - x;
+    card(x, 114, w, 278, false);
+    if(!game) {
+        text_at(x + 13, 123, w - 26, UI_FONT_SMALL, muted, "SELECTED GAME");
+        text_wrap(x + 13, 168, w - 26, 3, UI_FONT_BODY, muted, "No game selected");
+        return;
+    }
+
+    char meta[80];
+    format_game_meta(game, meta, sizeof(meta));
+    uint16_t vcolor = muted;
+    const char *vbadge = game_video_badge(game, &vcolor);
+
+    bool show_cover = snapshot && snapshot->has_game_cover &&
+                      snapshot->game_cover_index == game_index;
+    if(show_cover) {
+        int cx = x + (w - (int)GDEMU_COVER_SIZE) / 2;
+        int cy = 122;
+        box(cx - 1, cy - 1, (int)GDEMU_COVER_SIZE + 2, (int)GDEMU_COVER_SIZE + 2, border);
+        draw_cover_vq(cx, cy, snapshot->game_cover_vq);
+
+        int ty = cy + (int)GDEMU_COVER_SIZE + 6;
+        unsigned rows = text_wrap(x + 12, ty, w - 24, 2, UI_FONT_SMALL, primary, game->title);
+        int y = ty + (int)rows * 18 + 3;
+        int meta_w = game->favorite ? w - 42 : w - 24;
+        text_at(x + 12, y, meta_w, UI_FONT_SMALL, muted, meta);
+        if(game->favorite)
+            star(x + w - 26, y + 3, amber);
+        y += 18;
+        if(y + 18 <= 388) {
+            char line2[96];
+            size_t lp = 0;
+            line2[0] = '\0';
+            if(game->product_id[0])
+                lp += (size_t)snprintf(line2 + lp, sizeof(line2) - lp, "%s", game->product_id);
+            if(game->maker[0] && lp + 4 < sizeof(line2))
+                lp += (size_t)snprintf(line2 + lp, sizeof(line2) - lp, "%s%s",
+                                       lp ? " · " : "", game->maker);
+            int right_w = vbadge ? receiver_font_width(UI_FONT_SMALL, vbadge) + 8 : 0;
+            if(line2[0])
+                text_at(x + 12, y, w - 24 - right_w, UI_FONT_SMALL, muted, line2);
+            if(vbadge)
+                text_right(x + w - 12 - right_w, y, right_w, UI_FONT_SMALL, vcolor, vbadge);
+            y += 18;
+            if(game->collection_count && y + 18 <= 388) {
+                char col_line[96];
+                size_t len = 0;
+                col_line[0] = '\0';
+                for(size_t i = 0; i < game->collection_count && len + 4 < sizeof(col_line); ++i) {
+                    const char *name = gdemu_collection_name(game->collections[i]);
+                    len += (size_t)snprintf(col_line + len, sizeof(col_line) - len, "%s%s",
+                                            i ? ", " : "", name);
+                }
+                text_at(x + 12, y, w - 24, UI_FONT_SMALL, primary, col_line);
+            }
+        }
+        return;
+    }
+
+    text_at(x + 13, 121, w - 92, UI_FONT_SMALL, muted, "SELECTED GAME");
+    if(vbadge)
+        text_right(x + w - 82, 121, 70, UI_FONT_SMALL, vcolor, vbadge);
+    unsigned rows = text_wrap(x + 13, 144, w - 26, 3, UI_FONT_BODY, primary, game->title);
+    int y = 144 + (int)rows * 22 + 6;
+    text_at(x + 13, y, w - 26, UI_FONT_SMALL, muted, meta);
+    y += 19;
+    if(game->product_id[0] || game->release_date[0]) {
+        char sub[64];
+        if(game->product_id[0] && game->release_date[0])
+            snprintf(sub, sizeof(sub), "%s · %s", game->product_id, game->release_date);
+        else
+            snprintf(sub, sizeof(sub), "%s",
+                     game->product_id[0] ? game->product_id : game->release_date);
+        text_at(x + 13, y, w - 26, UI_FONT_SMALL, muted, sub);
+        y += 19;
+    }
+    if(game->maker[0] && y + 18 <= 385) {
+        text_at(x + 13, y, w - 26, UI_FONT_SMALL, muted, game->maker);
+        y += 19;
+    }
+    if(game->has_peripherals && y + 18 <= 385) {
+        char periph[96];
+        format_game_peripherals(game->peripherals, periph, sizeof(periph));
+        if(periph[0]) {
+            text_at(x + 13, y, w - 26, UI_FONT_SMALL, accent, periph);
+            y += 19;
+        }
+    }
+    if(game->favorite && y + 18 <= 385) {
+        star(x + 14, y + 3, amber);
+        text_at(x + 33, y, w - 44, UI_FONT_SMALL, amber, "Favorite");
+        y += 20;
+    }
+
+    y += 4;
+    if(game->collection_count && y + 34 <= 385) {
+        box(x + 13, y - 3, w - 26, 1, border);
+        text_at(x + 13, y + 1, w - 26, UI_FONT_SMALL, muted, "Collections");
+        y += 20;
+        for(size_t i = 0; i < game->collection_count && y + 18 <= 385; ++i) {
+            char more[25];
+            size_t remaining = game->collection_count - i;
+            const char *name = gdemu_collection_name(game->collections[i]);
+            if(remaining > 1 && y + 36 > 385) {
+                snprintf(more, sizeof(more), "+%u more", (unsigned)remaining);
+                name = more;
+            }
+            text_at(x + 13, y, w - 26, UI_FONT_SMALL, primary, name);
+            y += 18;
+        }
+    }
+}
+
+static void draw_disc_picker(const struct receiver_ui *ui) {
+    size_t count;
+    const struct gdemu_game *games = gdemu_games(&count);
+    if(!ui->visible_count || ui->selected >= ui->visible_count ||
+       ui->visible[ui->selected] >= count)
+        return;
+    const struct gdemu_game *game = &games[ui->visible[ui->selected]];
+    size_t disc_count = gdemu_game_disc_count(game);
+
+    const int w = 404, h = 258;
+    const int x = (WIDTH - w) / 2, y = 118;
+    card(x, y, w, h, true);
+    text_at(x + 16, y + 12, w - 32, UI_FONT_BODY, primary, "Select disc");
+    text_at(x + 16, y + 38, w - 32, UI_FONT_SMALL, muted, game->title);
+    box(x + 10, y + 63, w - 20, 1, border);
+
+    for(size_t row = 0; row < RECEIVER_UI_DISC_ROWS && ui->disc_scroll + row < disc_count; ++row) {
+        size_t idx = ui->disc_scroll + row;
+        int ry = y + 70 + (int)row * 29;
+        bool active = idx == ui->disc_selected;
+        if(active) {
+            rounded_box(x + 8, ry, w - 26, 27, selection);
+            box(x + 8, ry + 4, 3, 19, accent);
+        }
+        char label_buf[40];
+        const char *label = gdemu_game_disc_label(game, idx);
+        if(!label) {
+            snprintf(label_buf, sizeof(label_buf), "Disc %u",
+                     (unsigned)gdemu_game_disc_number(game, idx));
+            label = label_buf;
+        }
+        char slot_buf[20];
+        snprintf(slot_buf, sizeof(slot_buf), "SD slot %02u",
+                 (unsigned)gdemu_game_disc_slot(game, idx));
+        text_at(x + 18, ry + 1, w - 132, UI_FONT_BODY, active ? primary : muted, label);
+        text_right(x + w - 114, ry + 3, 88, UI_FONT_SMALL, active ? accent : muted, slot_buf);
+    }
+    scrollbar(x + w - 13, y + 71, 173, ui->disc_scroll, disc_count, RECEIVER_UI_DISC_ROWS);
+}
+
+static void draw_games_options(const struct receiver_ui *ui,
+                               const struct receiver_ui_snapshot *snapshot) {
+    for(size_t i = 0; i < WIDTH * STATUS_TOP; ++i)
+        framebuffer[i] = (framebuffer[i] & 0xf7de) >> 1;
+
+    const int w = 486, h = 266;
+    const int x = (WIDTH - w) / 2, y = 116;
+    rounded_box(x + 3, y + 5, w, h, RGB(5, 8, 13));
+    card(x, y, w, h, true);
+    text_at(x + 16, y + 10, 240, UI_FONT_BODY, primary, "View, Sort & Quick Jump");
+    if(snapshot->keyboard_connected)
+        text_right(x + 256, y + 13, w - 272, UI_FONT_SMALL, green, "Keyboard jump ready");
+    box(x + 10, y + 38, w - 20, 1, border);
+
+    /* Row 0: Quick jump strip + live preview */
+    struct receiver_ui_jump_group groups[RECEIVER_UI_JUMP_MAX];
+    size_t group_count = receiver_ui_jump_groups(ui, groups, RECEIVER_UI_JUMP_MAX);
+    size_t count;
+    const struct gdemu_game *games = gdemu_games(&count);
+    int r0y = y + 44;
+    bool r0_active = ui->games_options_row == 0;
+    if(r0_active) {
+        rounded_box(x + 8, r0y, w - 16, 54, selection);
+        box(x + 8, r0y + 4, 3, 46, accent);
+    }
+    text_at(x + 18, r0y + 4, 110, UI_FONT_SMALL, r0_active ? primary : muted, "Quick jump");
+    if(!group_count) {
+        text_at(x + 128, r0y + 4, w - 146, UI_FONT_SMALL, muted, "No games in current filter");
+    }
+    else {
+        size_t sel = ui->jump_selected < group_count ? ui->jump_selected : 0;
+        const int strip_x = x + 116;
+        const int strip_w = w - 132;
+        size_t start = sel > 3 ? sel - 3 : 0;
+        int cx = strip_x;
+        if(start > 0) {
+            text_at(cx, r0y + 4, 14, UI_FONT_SMALL, muted, "<");
+            cx += 14;
+        }
+        for(size_t i = start; i < group_count; ++i) {
+            int chip_w = receiver_font_width(UI_FONT_SMALL, groups[i].label) + 12;
+            if(chip_w < 24)
+                chip_w = 24;
+            if(cx + chip_w + 14 > strip_x + strip_w) {
+                text_at(strip_x + strip_w - 12, r0y + 4, 12, UI_FONT_SMALL, muted, ">");
+                break;
+            }
+            bool is_sel = i == sel;
+            rounded_box(cx, r0y + 3, chip_w, 22, is_sel ? accent : border);
+            text_center(cx, r0y + 4, chip_w, UI_FONT_SMALL,
+                        is_sel ? background : primary, groups[i].label);
+            cx += chip_w + 4;
+        }
+        char preview[192];
+        const char *first_title = "";
+        if(groups[sel].first < ui->visible_count && ui->visible[groups[sel].first] < count)
+            first_title = games[ui->visible[groups[sel].first]].title;
+        snprintf(preview, sizeof(preview), "%.11s (%u) · %.96s",
+                 groups[sel].label, (unsigned)groups[sel].count, first_title);
+        text_at(x + 18, r0y + 31, w - 36, UI_FONT_SMALL, r0_active ? accent : muted, preview);
+    }
+
+    /* Rows 1..4: View, Sort, Filter, Force VGA */
+    const int base_y = y + 106;
+    const int row_h = 34;
+    for(unsigned r = 1; r <= 4; ++r) {
+        if(r == 4 && !ui->visible_count)
+            break;
+        int ry = base_y + (int)(r - 1) * (row_h + 4);
+        bool active = ui->games_options_row == r;
+        if(active) {
+            rounded_box(x + 8, ry, w - 16, row_h, selection);
+            box(x + 8, ry + 4, 3, row_h - 8, accent);
+        }
+        const char *label = "";
+        char val[96];
+        val[0] = '\0';
+        uint16_t val_color = active ? primary : muted;
+        if(r == 1) {
+            label = "View layout";
+            snprintf(val, sizeof(val), "<  %s  >", receiver_ui_layout_name(ui->games_layout));
+            val_color = active ? accent : primary;
+        }
+        else if(r == 2) {
+            label = "Sort by";
+            snprintf(val, sizeof(val), "<  %s  >", receiver_ui_sort_name(ui->game_sort));
+            val_color = active ? accent : primary;
+        }
+        else if(r == 3) {
+            label = "Filter";
+            snprintf(val, sizeof(val), "<  %s  >", receiver_ui_filter_name(ui->filter));
+            val_color = active ? accent : primary;
+        }
+        else if(r == 4) {
+            label = "Force VGA (launch)";
+            const struct gdemu_game *g = (ui->selected < ui->visible_count &&
+                                          ui->visible[ui->selected] < count) ?
+                &games[ui->visible[ui->selected]] : NULL;
+            bool auto_on = g && g->force_vga != GDEMU_FORCE_VGA_DEFAULT ?
+                (g->force_vga == GDEMU_FORCE_VGA_ON) : snapshot->force_vga;
+            if(ui->launch_vga_override == GDEMU_FORCE_VGA_ON) {
+                snprintf(val, sizeof(val), "<  Force On  >");
+                val_color = green;
+            }
+            else if(ui->launch_vga_override == GDEMU_FORCE_VGA_OFF) {
+                snprintf(val, sizeof(val), "<  Force Off  >");
+                val_color = amber;
+            }
+            else {
+                snprintf(val, sizeof(val), "<  Auto (%s)  >", auto_on ? "On" : "Off");
+                val_color = active ? accent : muted;
+            }
+        }
+        text_at(x + 18, ry + 5, 196, UI_FONT_BODY, active ? primary : muted, label);
+        text_right(x + 216, ry + 5, w - 234, UI_FONT_BODY, val_color, val);
+    }
+}
+
+static void format_games_header(const struct receiver_ui *ui, char *out, size_t size) {
+    const char *filter_name = receiver_ui_filter_name(ui->filter);
+    enum receiver_ui_games_view view = ui->games_view;
+    if(view == UI_GAMES_DISC_PICKER)
+        view = ui->games_disc_parent;
+    else if(view == UI_GAMES_OPTIONS)
+        view = ui->games_options_parent;
+    if(view == UI_GAMES_COLLECTION) {
+        if(ui->game_sort != UI_SORT_SLOT)
+            snprintf(out, size, "%s · %s", filter_name, receiver_ui_sort_name(ui->game_sort));
+        else
+            snprintf(out, size, "Filter / %s", filter_name);
+    }
+    else if(ui->game_sort != UI_SORT_SLOT) {
+        snprintf(out, size, "%s · %s", filter_name, receiver_ui_sort_name(ui->game_sort));
+    }
+    else {
+        snprintf(out, size, "%s", filter_name);
+    }
+}
+
+static void draw_games_grid(const struct receiver_ui *ui,
+                            const struct receiver_ui_snapshot *snapshot) {
+    const int w = RIGHT - LEFT;
+    card(LEFT, 114, w, 278, false);
+
+    char heading[GDEMU_TITLE_SIZE + 40];
+    format_games_header(ui, heading, sizeof(heading));
+    char count_string[24];
+    snprintf(count_string, sizeof(count_string), "%u game%s", (unsigned)ui->visible_count,
+             ui->visible_count == 1 ? "" : "s");
+
+    size_t count;
+    const struct gdemu_game *games = gdemu_games(&count);
+    text_at(LEFT + 13, 119, 250, UI_FONT_BODY, primary, heading);
+    if(ui->visible_count && ui->selected < ui->visible_count &&
+       ui->visible[ui->selected] < count) {
+        const struct gdemu_game *sel = &games[ui->visible[ui->selected]];
+        char meta[96];
+        format_game_meta(sel, meta, sizeof(meta));
+        uint16_t vc = muted;
+        const char *vb = game_video_badge(sel, &vc);
+        char right_summary[160];
+        if(vb)
+            snprintf(right_summary, sizeof(right_summary), "%s · %s · %s",
+                     meta, vb, count_string);
+        else
+            snprintf(right_summary, sizeof(right_summary), "%s · %s", meta, count_string);
+        text_right(LEFT + 266, 122, w - 280, UI_FONT_SMALL,
+                   sel->vga == GDEMU_VGA_NO ? amber : muted, right_summary);
+    }
+    else {
+        text_right(LEFT + w - 97, 122, 82, UI_FONT_SMALL, muted, count_string);
+    }
+    box(LEFT + 8, 145, w - 16, 1, border);
+
+    if(!ui->visible_count) {
+        const char *error = gdemu_catalog_error();
+        text_wrap(LEFT + 18, 174, w - 36, 5, UI_FONT_BODY, muted,
+                  error ? error : "No games match this filter.");
+        return;
+    }
+
+    static uint8_t cover_buf[GDEMU_COVER_VQ_BYTES];
+    const int tile_w = 132, tile_h = 114, gap_x = 6, gap_y = 6;
+    const int start_x = LEFT + 10, start_y = 152;
+    for(size_t i = 0; i < RECEIVER_UI_GRID_VISIBLE && ui->scroll + i < ui->visible_count; ++i) {
+        size_t index = ui->scroll + i;
+        if(ui->visible[index] >= count)
+            continue;
+        size_t gidx = ui->visible[index];
+        const struct gdemu_game *game = &games[gidx];
+        int col = (int)(i % RECEIVER_UI_GRID_COLS);
+        int row = (int)(i / RECEIVER_UI_GRID_COLS);
+        int tx = start_x + col * (tile_w + gap_x);
+        int ty = start_y + row * (tile_h + gap_y);
+        bool active = index == ui->selected;
+
+        rounded_box(tx, ty, tile_w, tile_h, active ? accent : border);
+        rounded_box(tx + 1, ty + 1, tile_w - 2, tile_h - 2, active ? selection : background);
+
+        int ax = tx + (tile_w - 80) / 2;
+        int ay = ty + 6;
+        bool drew_cover = false;
+        if(snapshot && (snapshot->grid_cover_mask & (1u << i)) &&
+           snapshot->grid_cover_indices[i] == gidx &&
+           gdemu_cached_cover_vq(gidx, cover_buf)) {
+            box(ax - 1, ay - 1, 82, 82, border);
+            draw_cover_vq_80(ax, ay, cover_buf);
+            drew_cover = true;
+        }
+        if(!drew_cover) {
+            rounded_box(ax, ay, 80, 80, panel);
+            char slot_str[12];
+            snprintf(slot_str, sizeof(slot_str), "SD %02u", (unsigned)game->slot);
+            text_center(ax + 4, ay + 12, 72, UI_FONT_SMALL, muted, slot_str);
+            if(game->region[0])
+                text_center(ax + 4, ay + 34, 72, UI_FONT_SMALL, accent, game->region);
+            uint16_t vc = muted;
+            const char *vb = game_video_badge(game, &vc);
+            if(vb)
+                text_center(ax + 2, ay + 56, 76, UI_FONT_SMALL, vc,
+                            game->vga == GDEMU_VGA_NO ? "No VGA" : vb);
+        }
+
+        if(game->favorite)
+            star(tx + tile_w - 17, ty + 6, amber);
+        size_t dc = gdemu_game_disc_count(game);
+        if(dc > 1) {
+            char dbuf[16];
+            snprintf(dbuf, sizeof(dbuf), "%uD", (unsigned)dc);
+            rounded_box(tx + 4, ty + 6, 22, 16, panel);
+            text_center(tx + 4, ty + 5, 22, UI_FONT_SMALL, accent, dbuf);
+        }
+        if(game->vga == GDEMU_VGA_NO && drew_cover)
+            rounded_box(tx + 5, ty + 78, 8, 8, amber);
+
+        text_center(tx + 4, ty + 90, tile_w - 8, UI_FONT_SMALL,
+                    active ? primary : muted, game->title);
+    }
+
+    size_t total_rows = (ui->visible_count + RECEIVER_UI_GRID_COLS - 1u) / RECEIVER_UI_GRID_COLS;
+    size_t row_scroll = ui->scroll / RECEIVER_UI_GRID_COLS;
+    scrollbar(RIGHT - 10, 152, 232, row_scroll, total_rows, RECEIVER_UI_GRID_ROWS);
+}
+
+static void draw_games_compact(const struct receiver_ui *ui) {
+    const int w = RIGHT - LEFT;
+    card(LEFT, 114, w, 278, false);
+
+    char heading[GDEMU_TITLE_SIZE + 40];
+    format_games_header(ui, heading, sizeof(heading));
+    char count_string[24];
+    snprintf(count_string, sizeof(count_string), "%u game%s", (unsigned)ui->visible_count,
+             ui->visible_count == 1 ? "" : "s");
+    text_at(LEFT + 13, 118, w - 115, UI_FONT_BODY, primary, heading);
+    text_right(LEFT + w - 100, 121, 86, UI_FONT_SMALL, muted, count_string);
+    box(LEFT + 8, 144, w - 16, 1, border);
+
+    size_t count;
+    const struct gdemu_game *games = gdemu_games(&count);
+    if(!ui->visible_count) {
+        const char *error = gdemu_catalog_error();
+        text_wrap(LEFT + 18, 174, w - 36, 5, UI_FONT_BODY, muted,
+                  error ? error : "No games match this filter.");
+        return;
+    }
+
+    for(size_t row = 0; row < RECEIVER_UI_COMPACT_ROWS && ui->scroll + row < ui->visible_count; ++row) {
+        size_t index = ui->scroll + row;
+        if(ui->visible[index] >= count)
+            continue;
+        const struct gdemu_game *game = &games[ui->visible[index]];
+        const int y = 148 + (int)row * 24;
+        bool active = index == ui->selected;
+        if(active) {
+            rounded_box(LEFT + 6, y, w - 22, 22, selection);
+            box(LEFT + 6, y + 3, 3, 16, accent);
+        }
+
+        char slot[16];
+        size_t dc = gdemu_game_disc_count(game);
+        if(dc > 1)
+            snprintf(slot, sizeof(slot), "%02u-%02u", (unsigned)gdemu_game_disc_slot(game, 0),
+                     (unsigned)gdemu_game_disc_slot(game, dc - 1));
+        else
+            snprintf(slot, sizeof(slot), "%02u", (unsigned)game->slot);
+        text_right(LEFT + 12, y + 2, 44, UI_FONT_SMALL, muted, slot);
+        text_at(LEFT + 64, y + 2, 276, UI_FONT_SMALL, active ? primary : muted, game->title);
+
+        if(game->region[0])
+            text_center(LEFT + 344, y + 2, 34, UI_FONT_SMALL, muted, game->region);
+        if(game->release_date[0]) {
+            char yr[8];
+            snprintf(yr, sizeof(yr), "%.4s", game->release_date);
+            text_center(LEFT + 382, y + 2, 40, UI_FONT_SMALL, muted, yr);
+        }
+        uint16_t vc = muted;
+        const char *vb = game_video_badge(game, &vc);
+        if(vb)
+            text_center(LEFT + 424, y + 2, 82, UI_FONT_SMALL, vc,
+                        game->wince ? "WinCE" : vb);
+        if(dc > 1) {
+            char badge[12];
+            snprintf(badge, sizeof(badge), "%uD", (unsigned)dc);
+            text_center(LEFT + 510, y + 2, 26, UI_FONT_SMALL, active ? accent : muted, badge);
+        }
+        if(game->favorite)
+            star(LEFT + w - 35, y + 4, amber);
+    }
+    scrollbar(RIGHT - 11, 148, 236, ui->scroll, ui->visible_count, RECEIVER_UI_COMPACT_ROWS);
+}
+
+static void draw_games(const struct receiver_ui *ui,
+                       const struct receiver_ui_snapshot *snapshot) {
     if(ui->games_view == UI_GAMES_COLLECTIONS) {
         draw_filters(ui);
         return;
     }
+    if(ui->games_layout == RECEIVER_GAMES_LAYOUT_GRID) {
+        draw_games_grid(ui, snapshot);
+        return;
+    }
+    if(ui->games_layout == RECEIVER_GAMES_LAYOUT_COMPACT) {
+        draw_games_compact(ui);
+        return;
+    }
 
-    const int w = 358;
+    const int w = 348;
     card(LEFT, 114, w, 278, false);
     char count_string[24];
     snprintf(count_string, sizeof(count_string), "%u game%s", (unsigned)ui->visible_count,
              ui->visible_count == 1 ? "" : "s");
-    const char *filter_name = receiver_ui_filter_name(ui->filter);
-    char breadcrumb[GDEMU_TITLE_SIZE + 16];
-    if(ui->games_view == UI_GAMES_COLLECTION) {
-        snprintf(breadcrumb, sizeof(breadcrumb), "Collections / %s", filter_name);
-        filter_name = breadcrumb;
-    }
-    text_at(LEFT + 13, 120, w - 108, UI_FONT_BODY, primary, filter_name);
+    char heading[GDEMU_TITLE_SIZE + 40];
+    format_games_header(ui, heading, sizeof(heading));
+    text_at(LEFT + 13, 120, w - 108, UI_FONT_BODY, primary, heading);
     text_right(LEFT + w - 97, 124, 82, UI_FONT_SMALL, muted, count_string);
     box(LEFT + 8, 148, w - 16, 1, border);
 
     size_t count;
     const struct gdemu_game *games = gdemu_games(&count);
     const struct gdemu_game *selected = NULL;
+    size_t selected_game_index = 0;
     if(!ui->visible_count) {
         const char *error = gdemu_catalog_error();
         text_wrap(LEFT + 15, 173, w - 30, 5, UI_FONT_BODY, muted,
-                  error ? error : "No games in this collection.");
+                  error ? error : "No games match this filter.");
     }
 
     for(size_t row = 0; row < RECEIVER_UI_GAME_ROWS && ui->scroll + row < ui->visible_count; ++row) {
         size_t index = ui->scroll + row;
         if(ui->visible[index] >= count)
             continue;
-        const struct gdemu_game *game = &games[ui->visible[index]];
+        size_t gidx = ui->visible[index];
+        const struct gdemu_game *game = &games[gidx];
         const int y = 151 + (int)row * 32;
         bool active = index == ui->selected;
         if(active) {
             selected = game;
+            selected_game_index = gidx;
             rounded_box(LEFT + 6, y, w - 22, 30, selection);
             box(LEFT + 6, y + 4, 3, 22, accent);
         }
         char slot[12];
         snprintf(slot, sizeof(slot), "%02u", (unsigned)game->slot);
-        text_right(LEFT + 13, y + 5, 38, UI_FONT_SMALL, muted, slot);
-        text_at(LEFT + 61, y + 2, w - 101, UI_FONT_BODY, active ? primary : muted, game->title);
-        if(game->favorite)
-            star(LEFT + w - 35, y + 8, amber);
+        text_right(LEFT + 13, y + 5, 36, UI_FONT_SMALL, muted, slot);
+        size_t dc = gdemu_game_disc_count(game);
+        bool non_vga = game->vga == GDEMU_VGA_NO;
+        int right_x = LEFT + w - 22;
+        if(game->favorite) {
+            star(right_x - 13, y + 8, amber);
+            right_x -= 18;
+        }
+        if(dc > 1) {
+            char badge[16];
+            snprintf(badge, sizeof(badge), "%uD", (unsigned)dc);
+            right_x -= 24;
+            rounded_box(right_x, y + 6, 24, 18, border);
+            text_center(right_x, y + 6, 24, UI_FONT_SMALL, active ? accent : muted, badge);
+            right_x -= 4;
+        }
+        if(non_vga) {
+            right_x -= 46;
+            rounded_box(right_x, y + 6, 46, 18, border);
+            text_center(right_x, y + 6, 46, UI_FONT_SMALL, amber, "No VGA");
+            right_x -= 4;
+        }
+        text_at(LEFT + 57, y + 2, right_x - (LEFT + 57) - 2, UI_FONT_BODY,
+                active ? primary : muted, game->title);
     }
     scrollbar(LEFT + w - 11, 151, 222, ui->scroll, ui->visible_count, RECEIVER_UI_GAME_ROWS);
-    game_details(selected);
+    game_details(selected, selected_game_index, snapshot);
 }
 
 /* Composite the artwork's ARGB8888 pixels onto an RGB565 backdrop. */
@@ -1561,6 +2121,21 @@ static void draw_system_overview(const struct receiver_ui *ui,
                            sys_ok ? (snapshot->system_settings.autostart ? "On" : "Off") : "Unavailable",
                            sys_ok ? primary : muted, active, false);
                 break;
+            case UI_SYSTEM_FORCE_VGA: {
+                char vga_label[40];
+                snprintf(vga_label, sizeof(vga_label), "%s (%s)",
+                         snapshot->force_vga ? "On" : "Off",
+                         snapshot->vga_cable ? "VGA cable" : "Non-VGA");
+                system_row(y, "Force VGA", vga_label,
+                           snapshot->force_vga ? (snapshot->vga_cable ? green : amber) : muted,
+                           active, false);
+                break;
+            }
+            case UI_SYSTEM_GAMES_VIEW:
+                system_row(y, "Default games view",
+                           receiver_ui_layout_name(snapshot->default_games_layout),
+                           accent, active, false);
+                break;
             case UI_SYSTEM_EXIT_BIOS:
                 system_row(y, "Exit to Dreamcast BIOS", NULL, amber, active, true);
                 break;
@@ -1796,11 +2371,27 @@ static void launch_modal(const struct receiver_ui_snapshot *snapshot) {
 
     size_t count;
     const struct gdemu_game *games = gdemu_games(&count);
-    for(size_t i = 0; i < count; ++i)
-        if(games[i].slot == snapshot->launch_slot && games[i].title[0]) {
-            text_center(x + 16, y + 126, w - 32, UI_FONT_BODY, muted, games[i].title);
-            break;
+    for(size_t i = 0; i < count; ++i) {
+        size_t dc = gdemu_game_disc_count(&games[i]);
+        for(size_t d = 0; d < dc; ++d) {
+            if(gdemu_game_disc_slot(&games[i], d) == snapshot->launch_slot && games[i].title[0]) {
+                char label[GDEMU_TITLE_SIZE + GDEMU_DISC_LABEL_SIZE + 8];
+                if(dc > 1) {
+                    const char *dl = gdemu_game_disc_label(&games[i], d);
+                    if(dl)
+                        snprintf(label, sizeof(label), "%s (%s)", games[i].title, dl);
+                    else
+                        snprintf(label, sizeof(label), "%s (Disc %u)", games[i].title,
+                                 (unsigned)gdemu_game_disc_number(&games[i], d));
+                }
+                else
+                    snprintf(label, sizeof(label), "%s", games[i].title);
+                text_center(x + 16, y + 126, w - 32, UI_FONT_BODY, muted, label);
+                i = count;
+                break;
+            }
         }
+    }
 }
 
 static int control(int x, const char *key, const char *label) {
@@ -1816,18 +2407,34 @@ static int control(int x, const char *key, const char *label) {
 static void footer(const struct receiver_ui *ui, const struct receiver_ui_snapshot *snapshot) {
     if(!snapshot->launch_slot && ui->vmu_pending == UI_ACTION_NONE) {
         int x = LEFT;
-        if(ui->tab == UI_TAB_GAMES && ui->games_view == UI_GAMES_COLLECTIONS) {
+        if(ui->tab == UI_TAB_GAMES && ui->games_view == UI_GAMES_OPTIONS) {
+            x = control(x, "A", ui->games_options_row == 0 ? "Jump" :
+                                ui->games_options_row == 3 ? "List" : "Change");
+            x = control(x, "D-pad", "Choose");
+            control(x, "B / Start", "Close");
+        } else if(ui->tab == UI_TAB_GAMES && ui->games_view == UI_GAMES_DISC_PICKER) {
+            x = control(x, "A", "Launch");
+            x = control(x, "B", "Back");
+            control(x, "D-pad", "Choose disc");
+        } else if(ui->tab == UI_TAB_GAMES && ui->games_view == UI_GAMES_COLLECTIONS) {
             x = control(x, "A", "Select");
             x = control(x, "B", "Back");
             x = control(x, "X", "Favorites");
             control(x, "D-pad", "Browse / page");
         } else if(ui->tab == UI_TAB_GAMES) {
-            x = control(x, "A", "Launch");
+            const char *a_label = "Launch";
+            size_t count;
+            const struct gdemu_game *games = gdemu_games(&count);
+            if(ui->visible_count && ui->selected < ui->visible_count &&
+               ui->visible[ui->selected] < count &&
+               gdemu_game_disc_count(&games[ui->visible[ui->selected]]) > 1)
+                a_label = "Discs";
+            x = control(x, "A", a_label);
             if(ui->filter != UI_FILTER_ALL)
                 x = control(x, "B", "Back");
-            x = control(x, "X", ui->filter == UI_FILTER_FAVORITES ? "All games" : "Favorites");
-            x = control(x, "Y", "Collections");
-            control(x, "D-pad", "Browse / page");
+            x = control(x, "X", ui->filter == UI_FILTER_FAVORITES ? "All" : "Favorites");
+            x = control(x, "Y", "Filter");
+            control(x, "Start", "View / Sort / Jump");
         } else if(ui->tab == UI_TAB_VMUS) {
             switch(ui->vmu_view) {
                 case UI_VMU_GRID: {
@@ -1906,8 +2513,11 @@ static void footer(const struct receiver_ui *ui, const struct receiver_ui_snapsh
                         bool is_toggle = ui->system_selected == UI_SYSTEM_CLOCK_MODE ||
                                          ui->system_selected == UI_SYSTEM_CHECKPOINT ||
                                          ui->system_selected == UI_SYSTEM_AUDIO ||
-                                         ui->system_selected == UI_SYSTEM_AUTOSTART;
-                        x = control(x, "A", is_toggle ? "Toggle" : "Select");
+                                         ui->system_selected == UI_SYSTEM_AUTOSTART ||
+                                         ui->system_selected == UI_SYSTEM_FORCE_VGA;
+                        const char *act = ui->system_selected == UI_SYSTEM_GAMES_VIEW ? "Cycle" :
+                                          is_toggle ? "Toggle" : "Select";
+                        x = control(x, "A", act);
                     }
                     control(x, "D-pad", "Browse");
                     break;
@@ -2023,11 +2633,20 @@ static bool same_view(const struct receiver_ui *ui) {
                last_ui.osk_page == ui->osk_page &&
                !strcmp(last_ui.text_edit, ui->text_edit) &&
                !strcmp(last_ui.text_edit_error, ui->text_edit_error);
-    if(last_ui.games_view != ui->games_view || last_ui.filter != ui->filter)
+    if(last_ui.games_view != ui->games_view || last_ui.filter != ui->filter ||
+       last_ui.games_layout != ui->games_layout || last_ui.game_sort != ui->game_sort ||
+       last_ui.launch_vga_override != ui->launch_vga_override)
         return false;
     if(ui->games_view == UI_GAMES_COLLECTIONS)
         return last_ui.filter_selected == ui->filter_selected &&
                last_ui.filter_scroll == ui->filter_scroll;
+    if(ui->games_view == UI_GAMES_OPTIONS &&
+       (last_ui.games_options_row != ui->games_options_row ||
+        last_ui.jump_selected != ui->jump_selected))
+        return false;
+    if(ui->games_view == UI_GAMES_DISC_PICKER &&
+       (last_ui.disc_selected != ui->disc_selected || last_ui.disc_scroll != ui->disc_scroll))
+        return false;
     return last_ui.selected == ui->selected && last_ui.scroll == ui->scroll &&
            last_ui.visible_count == ui->visible_count &&
            !memcmp(last_ui.visible, ui->visible, ui->visible_count * sizeof(ui->visible[0]));
@@ -2049,7 +2668,7 @@ void receiver_ui_draw(const struct receiver_ui *ui,
     header(snapshot);
     tab_bar(ui);
     switch(ui->tab) {
-        case UI_TAB_GAMES: draw_games(ui); break;
+        case UI_TAB_GAMES: draw_games(ui, snapshot); break;
         case UI_TAB_VMUS: draw_vmus(ui, snapshot); break;
         case UI_TAB_CONNECTION: draw_connection(snapshot); break;
         case UI_TAB_SYSTEM: draw_system(ui, snapshot); break;
@@ -2059,6 +2678,10 @@ void receiver_ui_draw(const struct receiver_ui *ui,
         launch_modal(snapshot);
     else if(ui->vmu_pending != UI_ACTION_NONE)
         vmu_modal(ui, snapshot);
+    else if(ui->tab == UI_TAB_GAMES && ui->games_view == UI_GAMES_OPTIONS)
+        draw_games_options(ui, snapshot);
+    else if(ui->tab == UI_TAB_GAMES && ui->games_view == UI_GAMES_DISC_PICKER)
+        draw_disc_picker(ui);
     present();
 }
 
