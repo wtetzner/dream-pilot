@@ -425,7 +425,7 @@ static void test_preference_upgrade(void) {
     assert(receiver_settings_save(&prefs) == RECEIVER_SETTINGS_OK);
     assert(write_calls == writes + 2);
     verify_block(4, 27);
-    assert(physical(4)[2 + 8] == 4 && physical(4)[2 + 57] == 0x03 &&
+    assert(physical(4)[2 + 8] == 5 && physical(4)[2 + 57] == 0x03 &&
            physical(4)[2 + 58] == 0 && physical(4)[2 + 59] == 0);
     verify_prefix_unchanged(3);
     expect_preferences(zone, false, false);
@@ -484,16 +484,39 @@ static void test_preference_upgrade(void) {
     assert(receiver_settings_load(&prefs) == RECEIVER_SETTINGS_INVALID);
     assert(receiver_settings_save(&prefs) == RECEIVER_SETTINGS_INVALID && write_calls == writes);
 
-    /* Reject out-of-range v4 options (layout=5 or reserved bits). */
+    /* Reject out-of-range v5 options (layout=5 or reserved bit 0x20). */
     record[2 + 58] = 1;
     record[2 + 57] = (5u << 1);
     put16(record + 62, crc16(record, 62));
     assert(receiver_settings_load(&prefs) == RECEIVER_SETTINGS_INVALID);
     assert(receiver_settings_save(&prefs) == RECEIVER_SETTINGS_INVALID && write_calls == writes);
-    record[2 + 57] = 0x10;
+    record[2 + 57] = 0x20;
     put16(record + 62, crc16(record, 62));
     assert(receiver_settings_load(&prefs) == RECEIVER_SETTINGS_INVALID);
     assert(receiver_settings_save(&prefs) == RECEIVER_SETTINGS_INVALID && write_calls == writes);
+
+    /* A legacy v4 record must still reject bit 4 (0x10), while a valid v4
+       record loads with fast_boot defaulting to false. */
+    record[2 + 8] = 4;
+    record[2 + 57] = 0x10;
+    put16(record + 62, crc16(record, 62));
+    assert(receiver_settings_load(&prefs) == RECEIVER_SETTINGS_INVALID);
+    record[2 + 57] = 1u | (RECEIVER_GAMES_LAYOUT_GRID << 1);
+    put16(record + 62, crc16(record, 62));
+    assert(receiver_settings_load(&prefs) == RECEIVER_SETTINGS_OK);
+    assert(prefs.force_vga && !prefs.fast_boot &&
+           prefs.games_layout == RECEIVER_GAMES_LAYOUT_GRID);
+
+    /* Saving fast_boot = true persists in a v5 record and round-trips. */
+    prefs.fast_boot = true;
+    assert(receiver_settings_save(&prefs) == RECEIVER_SETTINGS_OK);
+    assert(receiver_settings_load(&loaded) == RECEIVER_SETTINGS_OK);
+    assert(loaded.force_vga && loaded.fast_boot &&
+           loaded.games_layout == RECEIVER_GAMES_LAYOUT_GRID);
+    prefs.fast_boot = false;
+    assert(receiver_settings_save(&prefs) == RECEIVER_SETTINGS_OK);
+    assert(receiver_settings_load(&loaded) == RECEIVER_SETTINGS_OK);
+    assert(loaded.force_vga && !loaded.fast_boot);
 }
 
 static void reset_system(bool formatted) {

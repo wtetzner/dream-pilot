@@ -444,6 +444,10 @@ enum Transfer {
         #[arg(long, value_name = "STATE")]
         force_vga: Option<ToggleSetting>,
 
+        /// Fast boot: skip Dreamcast BIOS swirl and license screen on launch (on or off).
+        #[arg(long, value_name = "STATE")]
+        fast_boot: Option<ToggleSetting>,
+
         /// Set default Dreamcast Games tab layout (list, grid, compact, carousel, or large).
         #[arg(long, value_name = "VIEW", value_parser = system::GamesLayout::parse)]
         games_view: Option<system::GamesLayout>,
@@ -1281,6 +1285,7 @@ fn execute(transfer: &Transfer) -> Result<ExitCode, String> {
             audio,
             autostart,
             force_vga,
+            fast_boot,
             games_view,
             command,
         } => {
@@ -1329,6 +1334,12 @@ fn execute(transfer: &Transfer) -> Result<ExitCode, String> {
                 state = Some(system::set_force_vga(
                     &mut receiver,
                     vga == ToggleSetting::On,
+                )?);
+            }
+            if let Some(fast) = *fast_boot {
+                state = Some(system::set_fast_boot(
+                    &mut receiver,
+                    fast == ToggleSetting::On,
                 )?);
             }
             if let Some(view) = *games_view {
@@ -1512,6 +1523,16 @@ fn print_bios_state(state: &system::SystemState) {
     }
     if let Some(vga) = state.force_vga {
         println!("Force VGA: {}", if vga { "On" } else { "Off" });
+    }
+    if let Some(fast) = state.fast_boot {
+        println!(
+            "Fast boot: {}",
+            if fast {
+                "On (skip intro)"
+            } else {
+                "Off (retail BIOS)"
+            }
+        );
     }
     if let Some(view) = state.games_view {
         println!("Default games view: {view}");
@@ -1912,6 +1933,8 @@ mod tests {
                     disc,
                     force_vga,
                     no_force_vga,
+                    fast_boot,
+                    no_fast_boot,
                     target,
                 },
         } = parse(&[
@@ -1922,6 +1945,7 @@ mod tests {
             "--disc",
             "2",
             "--force-vga",
+            "--fast-boot",
             "Soulcalibur",
         ])
         .unwrap()
@@ -1931,14 +1955,17 @@ mod tests {
         assert_eq!(connection.serial.as_deref(), Some("COM3"));
         assert_eq!(disc, Some(2));
         assert!(force_vga && !no_force_vga);
+        assert!(fast_boot && !no_fast_boot);
         assert_eq!(target, games::LaunchTarget::Title("Soulcalibur".into()));
         assert!(matches!(
-            parse(&["games", "launch", "--no-force-vga", "0012"]).unwrap(),
+            parse(&["games", "launch", "--no-force-vga", "--no-fast-boot", "0012"]).unwrap(),
             Transfer::Games {
                 command: games::Command::Launch {
                     target: games::LaunchTarget::Slot(12),
                     force_vga: false,
                     no_force_vga: true,
+                    fast_boot: false,
+                    no_fast_boot: true,
                     ..
                 },
             }
@@ -1948,6 +1975,7 @@ mod tests {
             &["games", "launch", "0"][..],
             &["games", "launch", "10000"][..],
             &["games", "launch", "--force-vga", "--no-force-vga", "2"][..],
+            &["games", "launch", "--fast-boot", "--no-fast-boot", "2"][..],
             &["games", "list", "--serial", "COM3", "--host", "dc.local"][..],
             &[
                 "games", "launch", "--serial", "COM3", "--port", "17422", "2",
@@ -1964,13 +1992,24 @@ mod tests {
 
         let Transfer::System {
             force_vga,
+            fast_boot,
             games_view,
             ..
-        } = parse(&["system", "--force-vga", "on", "--games-view", "grid"]).unwrap()
+        } = parse(&[
+            "system",
+            "--force-vga",
+            "on",
+            "--fast-boot",
+            "on",
+            "--games-view",
+            "grid",
+        ])
+        .unwrap()
         else {
             panic!("expected system command");
         };
         assert_eq!(force_vga, Some(ToggleSetting::On));
+        assert_eq!(fast_boot, Some(ToggleSetting::On));
         assert_eq!(games_view, Some(system::GamesLayout::Grid));
     }
 

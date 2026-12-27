@@ -38,6 +38,7 @@ struct receiver_preferences {
     bool checkpoint;
     bool ntp_enabled;
     bool force_vga;
+    bool fast_boot;
     uint8_t games_layout;
 };
 

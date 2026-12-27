@@ -421,6 +421,7 @@ pub(super) struct SystemState {
     pub autostart: bool,
     pub vga_cable: Option<bool>,
     pub force_vga: Option<bool>,
+    pub fast_boot: Option<bool>,
     pub games_view: Option<GamesLayout>,
 }
 
@@ -508,6 +509,7 @@ fn parse_system_state(line: &str) -> Result<SystemState, String> {
     let mut autostart = true;
     let mut vga_cable = None;
     let mut force_vga = None;
+    let mut fast_boot = None;
     let mut games_view = None;
 
     for token in line.split_ascii_whitespace() {
@@ -616,6 +618,7 @@ fn parse_system_state(line: &str) -> Result<SystemState, String> {
             "autostart" => autostart = value == "1",
             "vga_cable" => vga_cable = Some(value == "1"),
             "force_vga" => force_vga = Some(value == "1"),
+            "fast_boot" => fast_boot = Some(value == "1"),
             "games_view" => {
                 if let Ok(idx) = value.parse::<u8>() {
                     games_view = GamesLayout::from_index(idx);
@@ -650,6 +653,7 @@ fn parse_system_state(line: &str) -> Result<SystemState, String> {
         autostart,
         vga_cable,
         force_vga,
+        fast_boot,
         games_view,
     })
 }
@@ -735,6 +739,14 @@ pub(super) fn set_force_vga(
     enabled: bool,
 ) -> Result<SystemState, String> {
     let input = files::send_request(receiver.connect()?, &system_request(9, &[u8::from(enabled)]))?;
+    read_system_reply(input)
+}
+
+pub(super) fn set_fast_boot(
+    receiver: &mut Endpoint,
+    enabled: bool,
+) -> Result<SystemState, String> {
+    let input = files::send_request(receiver.connect()?, &system_request(11, &[u8::from(enabled)]))?;
     read_system_reply(input)
 }
 
@@ -829,7 +841,7 @@ mod tests {
         .unwrap_err();
         assert!(legacy.contains("does not support system settings"));
 
-        let reply_id = b"OK id=0123456789abcdef net=ethernet net_ready=1 waiting_dial=0 modem_conn=0 ip=192.168.1.42 serial=ready gdemu=1 ntp=1 clock=synced time=2026-12-23T14:45 zone=UTC cp=on cp_status=ok bios=1 lang=1 stereo=1 autostart=1 cid=0123456789ABCDEF mac=00:d0:f1:12:34:56 name=Living%20Room%20%251 host=dc-living vga_cable=1 force_vga=1 games_view=2\n";
+        let reply_id = b"OK id=0123456789abcdef net=ethernet net_ready=1 waiting_dial=0 modem_conn=0 ip=192.168.1.42 serial=ready gdemu=1 ntp=1 clock=synced time=2026-12-23T14:45 zone=UTC cp=on cp_status=ok bios=1 lang=1 stereo=1 autostart=1 cid=0123456789ABCDEF mac=00:d0:f1:12:34:56 name=Living%20Room%20%251 host=dc-living vga_cable=1 force_vga=1 fast_boot=1 games_view=2\n";
         let with_id = read_system_reply(&reply_id[..]).unwrap();
         assert_eq!(with_id.console_id, Some(0x0123_4567_89ab_cdef));
         assert_eq!(with_id.mac.as_deref(), Some("00:D0:F1:12:34:56"));
@@ -837,9 +849,11 @@ mod tests {
         assert_eq!(with_id.hostname.as_deref(), Some("dc-living"));
         assert_eq!(with_id.vga_cable, Some(true));
         assert_eq!(with_id.force_vga, Some(true));
+        assert_eq!(with_id.fast_boot, Some(true));
         assert_eq!(with_id.games_view, Some(GamesLayout::Compact));
         assert_eq!(state.vga_cable, None);
         assert_eq!(state.force_vga, None);
+        assert_eq!(state.fast_boot, None);
         assert_eq!(state.games_view, None);
 
         assert_eq!(GamesLayout::parse("list").unwrap(), GamesLayout::List);
@@ -855,6 +869,9 @@ mod tests {
         let view_req = system_request(10, &[GamesLayout::Grid as u8]);
         assert_eq!(&view_req[..6], b"SYST\x0a\x01");
         assert!(view_req[6..].iter().all(|&b| b == 0));
+        let fast_req = system_request(11, &[1]);
+        assert_eq!(&fast_req[..6], b"SYST\x0b\x01");
+        assert!(fast_req[6..].iter().all(|&b| b == 0));
     }
 
     #[test]

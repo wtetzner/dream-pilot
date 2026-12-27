@@ -3,6 +3,7 @@
 
 #include <arch/exec.h>
 #include <dc/cdrom.h>
+#include <dc/flashrom.h>
 #include <dc/fs_dcload.h>
 #include <dc/video.h>
 #include <kos/cache.h>
@@ -44,7 +45,25 @@ static bool boot_via_bios;
    BIOS or an emulator's HLE BIOS can continue to use the manual loader. */
 #define BIOS_REENTRY_ADDRESS 0xac0002c8u
 #define BIOS_BOOT_DISC (-3)
+#define BIOS_BOOT_STATUS_ADDR 0xac000048u
+#define DIRECT_BOOT_LOAD_PHYS 0x0c00b800u
+#define DIRECT_BOOT_STACK_MARGIN 4096u
 
+#ifdef DISC_BOOT_HOST_TEST
+extern bool disc_boot_test_bios_reentry_available(void);
+extern void disc_boot_test_bios_boot(void) __attribute__((noreturn));
+extern void disc_boot_test_direct_boot(const uint8_t ip_prefix[BOOTSTRAP_OFFSET],
+                                       const uint8_t *image, uint32_t image_size) __attribute__((noreturn));
+
+static bool bios_reentry_available(void) {
+    return disc_boot_test_bios_reentry_available();
+}
+
+static void bios_boot_disc(void) __attribute__((noreturn));
+static void bios_boot_disc(void) {
+    disc_boot_test_bios_boot();
+}
+#else
 static bool bios_reentry_available(void) {
     const volatile uint16_t *entry = (const volatile uint16_t *)BIOS_REENTRY_ADDRESS;
     const uint16_t load_address = entry[0];
@@ -75,6 +94,7 @@ static void bios_boot_disc(void) {
     bios_entry_t entry = (bios_entry_t)BIOS_REENTRY_ADDRESS;
     entry(BIOS_BOOT_DISC);
 }
+#endif
 
 void disc_boot_cancel(void) {
     free(boot_image);
@@ -181,7 +201,79 @@ static void ip_enable_vga(uint8_t ip[IP_SIZE]) {
     ip[0x3d] = (uint8_t)hex[(nibble >= 0 ? nibble : 0) | 1];
 }
 
-const char *disc_boot_prepare(bool force_vga, char *message, size_t message_size,
+/* Read the console's factory region byte from flash partition 0 (offset 2:
+   '0' = Japan, '1' = US, '2' = Europe), falling back to flashrom_get_region().
+   Checking byte 2 directly handles Asian/variant consoles whose language or
+   broadcast bytes differ from the three standard 5-byte strings. */
+static char console_region_symbol(void) {
+    int start = 0, size = 0;
+    if(flashrom_info(FLASHROM_PT_SYSTEM, &start, &size) == 0 && size >= 5) {
+        uint8_t header[5] = {0};
+        int read = flashrom_read(start, header, sizeof(header));
+        if(read == 0 || read == (int)sizeof(header)) {
+            if(header[2] == '0')
+                return 'J';
+            if(header[2] == '1')
+                return 'U';
+            if(header[2] == '2')
+                return 'E';
+        }
+    }
+    switch(flashrom_get_region()) {
+        case FLASHROM_REGION_JAPAN: return 'J';
+        case FLASHROM_REGION_US: return 'U';
+        case FLASHROM_REGION_EUROPE: return 'E';
+        default: return 0;
+    }
+}
+
+static bool ip_matches_region(const uint8_t ip[IP_SIZE], char region) {
+    if(!region)
+        return true;
+    return memchr(ip + 0x30, (unsigned char)region, 8) != NULL;
+}
+
+/* Populate both the Area Symbols field (0x30..0x37) and the three 32-byte
+   Area Protection slots (0x3700..0x375F) for J/U/E so any resident code or
+   IP.BIN bootstrap inspecting either location sees all regions enabled. */
+static void ip_enable_all_regions(uint8_t ip[IP_SIZE]) {
+    static const uint8_t bra_skip[4] = {0x0e, 0xa0, 0x09, 0x00};
+    static const char *const area_strings[3] = {
+        "For JAPAN,TAIWAN,PHILIPINES.",
+        "For USA and CANADA.         ",
+        "For EUROPE.                 ",
+    };
+    memcpy(ip + 0x30, "JUE     ", 8);
+    for(size_t i = 0; i < 3; ++i) {
+        uint8_t *slot = ip + 0x3700 + i * 32;
+        memcpy(slot, bra_skip, 4);
+        memcpy(slot + 4, area_strings[i], 28);
+    }
+}
+
+static bool direct_boot_memory_safe(const void *image, uint32_t image_size) {
+#ifdef DISC_BOOT_HOST_TEST
+    (void)image;
+    (void)image_size;
+    return true;
+#else
+    volatile uint8_t stack_probe = 0;
+    uintptr_t src_phys = (uintptr_t)image & 0x1fffffffu;
+    uintptr_t sp_phys = (uintptr_t)&stack_probe & 0x1fffffffu;
+    uintptr_t dst_end = DIRECT_BOOT_LOAD_PHYS + image_size;
+    /* KOS's arch_exec_at copies forward to 0xac00b800 from a stack trampoline.
+       Require src >= dst (safe forward overlap) and keep the trampoline above
+       the destination range with headroom. */
+    if(src_phys < DIRECT_BOOT_LOAD_PHYS)
+        return false;
+    if(sp_phys <= dst_end + DIRECT_BOOT_STACK_MARGIN)
+        return false;
+    return true;
+#endif
+}
+
+const char *disc_boot_prepare(bool force_vga, bool fast_boot,
+                              char *message, size_t message_size,
                               void (*progress)(const char *)) {
     disc_boot_cancel();
     /* Installing the IP.BIN header would overwrite a resident dcload. */
@@ -223,27 +315,40 @@ const char *disc_boot_prepare(bool force_vga, char *message, size_t message_size
     if(!length)
         return "The disc has no boot filename.";
 
-    /* If Force VGA is requested on a VGA cable for a disc whose IP.BIN omits
-       the VGA flag, bypass the retail BIOS (which reads IP.BIN from disc and
-       rejects VGA) and boot through our direct loader with an in-RAM patch. */
+    bool is_wince = type == CD_GDROM &&
+                    (ip_bin[0x3e] == '1' || !strcmp(filename, "0WINCEOS.BIN"));
     bool need_vga_patch = force_vga && vid_check_cable() == CT_VGA && !ip_has_vga(ip_bin);
+    char console_region = console_region_symbol();
+    bool need_region_patch = !ip_matches_region(ip_bin, console_region);
+    bool has_bios_reentry = bios_reentry_available();
 
-    /* Let the BIOS initialize the selected disc and load its own executable
-       when the retail boot entry is available and no IP.BIN patch is needed.
-       The full boot also handles Windows CE and other formats which need
-       additional BIOS work. */
-    if(!need_vga_patch && bios_reentry_available()) {
+    /* Windows CE GD-ROMs require the retail BIOS boot path (MMU/OS loader
+       handoff). Force VGA on a non-VGA WinCE disc cannot be patched here, but
+       Fast Boot and region-free gracefully fall back to BIOS boot. */
+    if(is_wince) {
+        if(need_vga_patch)
+            return "Force VGA is not supported for Windows CE GD-ROM discs yet.";
+        if(!has_bios_reentry)
+            return "Windows CE GD-ROM boot is not supported without a retail BIOS.";
+        if(progress)
+            progress("Launching Windows CE disc via BIOS...");
         boot_via_bios = true;
         return NULL;
     }
 
-    /* Windows CE GD-ROMs require another BIOS boot step: their first file
-       sector must be loaded at a different address. Refuse that format
-       until its handoff is implemented and verified. */
-    if(type == CD_GDROM && (ip_bin[0x3e] == '1' || !strcmp(filename, "0WINCEOS.BIN")))
-        return need_vga_patch ?
-            "Force VGA is not supported for Windows CE GD-ROM discs yet." :
-            "Windows CE GD-ROM boot is not supported yet.";
+    /* Let the BIOS initialize the selected disc and load its own executable
+       when no in-RAM IP.BIN patch or Fast Boot is requested and retail BIOS
+       re-entry is available. */
+    if(!need_vga_patch && !need_region_patch && !fast_boot && has_bios_reentry) {
+        boot_via_bios = true;
+        return NULL;
+    }
+
+    if(need_region_patch) {
+        if(progress)
+            progress("Patching IP.BIN for region-free boot...");
+        ip_enable_all_regions(ip_bin);
+    }
 
     if(need_vga_patch) {
         if(progress)
@@ -267,12 +372,18 @@ const char *disc_boot_prepare(bool force_vga, char *message, size_t message_size
         disc_boot_cancel();
         return "Not enough memory for the disc's boot file.";
     }
+    if(!direct_boot_memory_safe(boot_image, boot_image_size)) {
+        disc_boot_cancel();
+        return "Not enough safe memory headroom for direct boot.";
+    }
     memcpy(boot_image, ip_bin + BOOTSTRAP_OFFSET, bootstrap_size);
 
     uint8_t *executable = boot_image + bootstrap_size;
     const char *error = NULL;
     if(progress)
-        progress("Loading Dreamcast boot file...");
+        progress(fast_boot && !need_vga_patch && !need_region_patch ?
+                 "Fast-loading Dreamcast boot file..." :
+                 "Loading Dreamcast boot file...");
     if(type == CD_GDROM) {
         if(!read_file_sectors(executable, file_fad, sectors))
             error = "Could not read the GD-ROM boot file.";
@@ -289,10 +400,23 @@ void disc_boot_execute(void) {
     if(boot_via_bios)
         bios_boot_disc();
 
-    /* arch_exec_at copies and enters the image. Its entry address is also
-       the destination address, so install the preceding IP.BIN bytes here
-       in low RAM, below the running KOS program. */
+#ifdef DISC_BOOT_HOST_TEST
+    disc_boot_test_direct_boot(ip_bin, boot_image, boot_image_size);
+#else
+    /* IP.BIN Bootstrap 1 inspects 0x8c000048 and jumps back to the BIOS menu
+       if it sees an error/open-lid status (6, 7, or 9). Normalize it cleanly
+       before handing control over. */
+    volatile uint32_t *boot_status = (volatile uint32_t *)BIOS_BOOT_STATUS_ADDR;
+    uint32_t status = *boot_status;
+    if(status == 6u || status == 7u || status == 9u)
+        *boot_status = 0u;
+
+    /* arch_exec_at copies and enters the image at 0xac00b800 (IP.BIN Bootstrap
+       1 -> Bootstrap 2 -> 1ST_READ.BIN), skipping the BIOS swirl and Sega
+       license screen while running the disc's own hardware initialization.
+       Install the preceding IP.BIN header bytes (0x8c008000..0x8c00b7ff) first. */
     memcpy((void *)0x8c008000, ip_bin, BOOTSTRAP_OFFSET);
     dcache_wback_range(0x8c008000, BOOTSTRAP_OFFSET);
     arch_exec_at(boot_image, boot_image_size, 0xac00b800);
+#endif
 }

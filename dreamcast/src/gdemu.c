@@ -722,6 +722,7 @@ static bool parse_toml(const char *p) {
         GAME_VGA = 1u << 11,
         GAME_WINCE = 1u << 12,
         GAME_FORCE_VGA = 1u << 13,
+        GAME_FAST_BOOT = 1u << 14,
         DISC_SLOT = 1,
         DISC_NUMBER = 2,
         DISC_LABEL = 4,
@@ -887,6 +888,15 @@ static bool parse_toml(const char *p) {
                 else
                     goto fail;
                 fields |= GAME_FORCE_VGA;
+            }
+            else if(length == 9 && !strncmp(key, "fast_boot", length) && !(fields & GAME_FAST_BOOT)) {
+                if(take(&p, "true"))
+                    game->fast_boot = GDEMU_FAST_BOOT_ON;
+                else if(take(&p, "false"))
+                    game->fast_boot = GDEMU_FAST_BOOT_OFF;
+                else
+                    goto fail;
+                fields |= GAME_FAST_BOOT;
             }
             else if(length == 8 && !strncmp(key, "favorite", length) && !(fields & GAME_FAVORITE)) {
                 if(take(&p, "true"))

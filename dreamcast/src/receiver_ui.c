@@ -304,6 +304,7 @@ static void select_filter(struct receiver_ui *ui, size_t filter, bool from_colle
     ui->selected = 0;
     ui->scroll = 0;
     ui->launch_vga_override = GDEMU_FORCE_VGA_DEFAULT;
+    ui->launch_fast_boot_override = GDEMU_FAST_BOOT_DEFAULT;
     ui->visible_count = 0;
     for(size_t i = 0; i < count; ++i)
         if(game_matches(&games[i], filter))
@@ -859,8 +860,10 @@ struct receiver_ui_event receiver_ui_key_event(struct receiver_ui *ui,
                     continue;
                 int lead = toupper((unsigned char)games[ui->visible[idx]].title[0]);
                 if(lead == target) {
-                    if(idx != ui->selected)
+                    if(idx != ui->selected) {
                         ui->launch_vga_override = GDEMU_FORCE_VGA_DEFAULT;
+                        ui->launch_fast_boot_override = GDEMU_FAST_BOOT_DEFAULT;
+                    }
                     ui->selected = idx;
                     scroll_games_to_selection(ui);
                     break;
@@ -974,6 +977,11 @@ static struct receiver_ui_event update_system(struct receiver_ui *ui, unsigned p
                 return (struct receiver_ui_event){
                     .action = UI_ACTION_FORCE_VGA,
                     .slot = !snapshot->force_vga,
+                };
+            case UI_SYSTEM_FAST_BOOT:
+                return (struct receiver_ui_event){
+                    .action = UI_ACTION_FAST_BOOT,
+                    .slot = !snapshot->fast_boot,
                 };
             case UI_SYSTEM_GAMES_VIEW: {
                 unsigned next = ((unsigned)snapshot->default_games_layout + 1u) %
@@ -1726,13 +1734,14 @@ static void apply_filter_in_options(struct receiver_ui *ui, size_t filter) {
     ui->selected = 0;
     ui->scroll = 0;
     ui->launch_vga_override = GDEMU_FORCE_VGA_DEFAULT;
+    ui->launch_fast_boot_override = GDEMU_FAST_BOOT_DEFAULT;
     ui->visible_count = 0;
     for(size_t i = 0; i < count; ++i)
         if(game_matches(&games[i], filter))
             ui->visible[ui->visible_count++] = (uint16_t)i;
     sort_visible(ui, false);
     sync_jump_selection(ui);
-    if(!ui->visible_count && ui->games_options_row == 4)
+    if(!ui->visible_count && ui->games_options_row >= 4)
         ui->games_options_row = 3;
 }
 
@@ -1780,7 +1789,7 @@ struct receiver_ui_event receiver_ui_update(struct receiver_ui *ui, unsigned but
 
     if(ui->tab == UI_TAB_GAMES) {
         if(ui->games_view == UI_GAMES_OPTIONS) {
-            unsigned rows = ui->visible_count ? 5u : 4u;
+            unsigned rows = ui->visible_count ? 6u : 4u;
             if(pressed & (UI_B | UI_START)) {
                 ui->games_view = ui->games_options_parent;
             }
@@ -1803,8 +1812,10 @@ struct receiver_ui_event receiver_ui_update(struct receiver_ui *ui, unsigned but
                         ui->jump_selected = (ui->jump_selected + 1) % n;
                     else if(pressed & UI_A) {
                         size_t next = groups[ui->jump_selected].first;
-                        if(next != ui->selected)
+                        if(next != ui->selected) {
                             ui->launch_vga_override = GDEMU_FORCE_VGA_DEFAULT;
+                            ui->launch_fast_boot_override = GDEMU_FAST_BOOT_DEFAULT;
+                        }
                         ui->selected = next;
                         scroll_games_to_selection(ui);
                         ui->games_view = ui->games_options_parent;
@@ -1858,6 +1869,21 @@ struct receiver_ui_event receiver_ui_update(struct receiver_ui *ui, unsigned but
                         GDEMU_FORCE_VGA_ON : GDEMU_FORCE_VGA_DEFAULT;
                 }
             }
+            else if(ui->games_options_row == 5) {
+                /* Cycle: Default (0) -> Force On (2) -> Force Off (1) -> Default (0) */
+                if(direction == UI_RIGHT || (pressed & UI_A)) {
+                    ui->launch_fast_boot_override = ui->launch_fast_boot_override == GDEMU_FAST_BOOT_DEFAULT ?
+                        GDEMU_FAST_BOOT_ON :
+                        ui->launch_fast_boot_override == GDEMU_FAST_BOOT_ON ?
+                        GDEMU_FAST_BOOT_OFF : GDEMU_FAST_BOOT_DEFAULT;
+                }
+                else if(direction == UI_LEFT) {
+                    ui->launch_fast_boot_override = ui->launch_fast_boot_override == GDEMU_FAST_BOOT_DEFAULT ?
+                        GDEMU_FAST_BOOT_OFF :
+                        ui->launch_fast_boot_override == GDEMU_FAST_BOOT_OFF ?
+                        GDEMU_FAST_BOOT_ON : GDEMU_FAST_BOOT_DEFAULT;
+                }
+            }
         }
         else if(ui->games_view == UI_GAMES_DISC_PICKER) {
             size_t count;
@@ -1881,6 +1907,7 @@ struct receiver_ui_event receiver_ui_update(struct receiver_ui *ui, unsigned but
                     event.action = UI_ACTION_LAUNCH;
                     event.slot = gdemu_game_disc_slot(game, ui->disc_selected);
                     event.vga_override = ui->launch_vga_override;
+                    event.fast_boot_override = ui->launch_fast_boot_override;
                 }
             }
         }
@@ -1934,8 +1961,10 @@ struct receiver_ui_event receiver_ui_update(struct receiver_ui *ui, unsigned but
             else
                 next = navigate_list(ui->selected, ui->visible_count,
                                      RECEIVER_UI_GAME_ROWS, direction);
-            if(next != ui->selected)
+            if(next != ui->selected) {
                 ui->launch_vga_override = GDEMU_FORCE_VGA_DEFAULT;
+                ui->launch_fast_boot_override = GDEMU_FAST_BOOT_DEFAULT;
+            }
             ui->selected = next;
             scroll_games_to_selection(ui);
         }
@@ -1953,6 +1982,7 @@ struct receiver_ui_event receiver_ui_update(struct receiver_ui *ui, unsigned but
                 event.action = UI_ACTION_LAUNCH;
                 event.slot = game->slot;
                 event.vga_override = ui->launch_vga_override;
+                event.fast_boot_override = ui->launch_fast_boot_override;
             }
         }
     }

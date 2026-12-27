@@ -169,6 +169,44 @@ impl fmt::Display for ForceVgaChoice {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum FastBootChoice {
+    #[default]
+    Default,
+    ForceOn,
+    ForceOff,
+}
+
+impl FastBootChoice {
+    pub(super) const ALL: [Self; 3] = [Self::Default, Self::ForceOn, Self::ForceOff];
+
+    pub(super) fn from_option(v: Option<bool>) -> Self {
+        match v {
+            None => Self::Default,
+            Some(true) => Self::ForceOn,
+            Some(false) => Self::ForceOff,
+        }
+    }
+
+    pub(super) fn to_option(self) -> Option<bool> {
+        match self {
+            Self::Default => None,
+            Self::ForceOn => Some(true),
+            Self::ForceOff => Some(false),
+        }
+    }
+}
+
+impl fmt::Display for FastBootChoice {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Default => f.write_str("Console default"),
+            Self::ForceOn => f.write_str("Fast boot (skip intro)"),
+            Self::ForceOff => f.write_str("Retail BIOS"),
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub(super) struct Upload {
     pub path: PathBuf,
@@ -343,6 +381,7 @@ pub(super) struct ConsoleSession {
     pub game_filter: GameFilter,
     pub game_sort: GameSort,
     pub launch_vga_override: Option<bool>,
+    pub launch_fast_boot_override: Option<bool>,
     pub game_slot_input: String,
     pub timezone_search: String,
     pub timezone_choice: Option<String>,
@@ -443,6 +482,7 @@ impl ConsoleSession {
             game_filter: GameFilter::All,
             game_sort: GameSort::Slot,
             launch_vga_override: None,
+            launch_fast_boot_override: None,
             game_slot_input: String::new(),
             timezone_search: String::new(),
             timezone_choice,
@@ -1107,6 +1147,7 @@ mod tests {
             autostart: true,
             vga_cable: Some(true),
             force_vga: Some(false),
+            fast_boot: Some(false),
             games_view: Some(system::GamesLayout::List),
         };
         let mut session = ConsoleSession::from_probe(
@@ -1370,6 +1411,7 @@ mod tests {
             autostart: true,
             vga_cable: Some(true),
             force_vga: Some(false),
+            fast_boot: Some(false),
             games_view: Some(system::GamesLayout::List),
         };
         let probed = ProbedConsole {

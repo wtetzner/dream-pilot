@@ -29,7 +29,8 @@ mod pixel_art;
 
 use console::{
     all_slots, animation_frame, endpoint_label, probe_console, same_console, slot_index,
-    ConnectDialog, ConsoleHealth, ConsoleId, ConsoleSession, ConsoleTab, ForceVgaChoice,
+    ConnectDialog, ConsoleHealth, ConsoleId, ConsoleSession, ConsoleTab, FastBootChoice,
+    ForceVgaChoice,
     GameFilter, GameSort, ManualTransport, PrefetchItem, ProbedConsole, TransferDialog,
     TransferTargetChoice, Upload, VmuRightPane, VmuSubView,
 };
@@ -275,6 +276,7 @@ enum Confirmation {
         id: ConsoleId,
         slot: u16,
         vga_override: Option<bool>,
+        fast_boot_override: Option<bool>,
     },
     FormatVmu { id: ConsoleId, slot: Slot },
     DeleteFiles {
@@ -385,6 +387,11 @@ enum Outcome {
     },
     OpenedCard(Card),
     ImportedCard(Card),
+    ReplacedCardDisc {
+        card: Card,
+        game_index: usize,
+        message: String,
+    },
     SavedCard(Card),
     CardCoversUpdated {
         card: Card,
@@ -537,6 +544,7 @@ enum Message {
     GameFilter(GameFilter),
     GameSort(GameSort),
     LaunchVgaOverride(ForceVgaChoice),
+    LaunchFastBootOverride(FastBootChoice),
     GameSlotInput(String),
     RequestLaunchGame,
     RequestLaunchSlot(u16),
@@ -562,6 +570,7 @@ enum Message {
     SetBiosAudio(bool),
     SetBiosAutostart(bool),
     SetForceVga(bool),
+    SetFastBoot(bool),
     SetGamesView(GamesLayout),
     RequestExitBios,
 
@@ -575,11 +584,18 @@ enum Message {
     CardFilter(GameFilter),
     SortCardGames(GameSort),
     ChangeCardForceVga(ForceVgaChoice),
+    ChangeCardFastBoot(FastBootChoice),
     GroupMultiDisc,
     MergeGameWith(isize),
     UngroupCardGame,
     MoveCardDisc(usize, isize),
     RemoveCardDisc(usize),
+    ReplaceCardDisc(usize),
+    ReplaceDiscChosen {
+        game_index: usize,
+        disc_index: usize,
+        path: Option<PathBuf>,
+    },
     ChangeDiscLabel(usize, String),
     ExtractDiscCovers,
     ImportCoversBoxDat,
@@ -2355,6 +2371,7 @@ impl App {
                         console.selected_game = Some(index);
                         console.selected_disc = 0;
                         console.launch_vga_override = None;
+                        console.launch_fast_boot_override = None;
                         console.game_slot_input = game.slot.to_string();
                     }
                 }
@@ -2418,6 +2435,11 @@ impl App {
                     console.launch_vga_override = choice.to_option();
                 }
             }
+            Message::LaunchFastBootOverride(choice) => {
+                if let Some(console) = self.active_console_mut() {
+                    console.launch_fast_boot_override = choice.to_option();
+                }
+            }
             Message::GameSlotInput(slot) => {
                 if let Some(console) = self.active_console_mut() {
                     if slot.bytes().all(|b| b.is_ascii_digit()) && slot.len() <= 4 {
@@ -2435,6 +2457,7 @@ impl App {
                             id: console.id,
                             slot,
                             vga_override: None,
+                            fast_boot_override: None,
                         });
                     }
                     _ => self.status("Enter a GDEMU slot from 1 through 9999.", true),
@@ -2447,6 +2470,7 @@ impl App {
                             id: console.id,
                             slot,
                             vga_override: console.launch_vga_override,
+                            fast_boot_override: console.launch_fast_boot_override,
                         });
                     }
                 }
@@ -2800,6 +2824,28 @@ impl App {
                     })
                 });
             }
+            Message::SetFastBoot(enabled) => {
+                if !self.ready() {
+                    return Task::none();
+                }
+                let Some(console) = self.active_console() else {
+                    return Task::none();
+                };
+                let id = console.id;
+                let mut endpoint = console.endpoint.clone();
+                return self.work("Saving Fast boot setting…", move || {
+                    let state = system::set_fast_boot(&mut endpoint, enabled)?;
+                    Ok(Outcome::SystemUpdated {
+                        id,
+                        state,
+                        message: if enabled {
+                            "Fast boot enabled (skip BIOS swirl & license screen).".into()
+                        } else {
+                            "Fast boot disabled (using retail BIOS).".into()
+                        },
+                    })
+                });
+            }
             Message::SetGamesView(layout) => {
                 if !self.ready() {
                     return Task::none();
@@ -2914,6 +2960,16 @@ impl App {
                     self.dirty = true;
                 }
             }
+            Message::ChangeCardFastBoot(choice) => {
+                if let Some(game) = self
+                    .card
+                    .as_mut()
+                    .and_then(|card| card.games.get_mut(self.card_game?))
+                {
+                    game.fast_boot = choice.to_option();
+                    self.dirty = true;
+                }
+            }
             Message::GroupMultiDisc => {
                 if let Some(card) = &mut self.card {
                     let count = card.auto_group_multidisc();
@@ -2982,6 +3038,74 @@ impl App {
                         }
                         Err(err) => self.status(err, true),
                     }
+                }
+            }
+            Message::ReplaceCardDisc(disc_index) => {
+                if let Some(game_index) = self.card_game {
+                    self.busy = Some("Choosing replacement disc image…");
+                    return Task::perform(
+                        async move {
+                            let path = rfd::AsyncFileDialog::new()
+                                .set_title("Choose replacement Dreamcast disc image")
+                                .add_filter("Dreamcast disc images", &["gdi", "cdi"])
+                                .pick_file()
+                                .await
+                                .map(|file| file.path().to_owned());
+                            Message::ReplaceDiscChosen {
+                                game_index,
+                                disc_index,
+                                path,
+                            }
+                        },
+                        |msg| msg,
+                    );
+                }
+            }
+            Message::ReplaceDiscChosen {
+                game_index,
+                disc_index,
+                path,
+            } => {
+                self.busy = None;
+                if let (Some(mut card), Some(path)) = (self.card.clone(), path) {
+                    return self.work("Reading replacement disc image…", move || {
+                        card.replace_disc(game_index, disc_index, &path)?;
+                        let file_name = path
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .unwrap_or("new image");
+                        let message = if let Some(game) = card.games.get(game_index) {
+                            if game.is_multidisc() {
+                                let disc_label = game
+                                    .discs
+                                    .get(disc_index)
+                                    .map(|d| {
+                                        if d.label.trim().is_empty() {
+                                            format!("Disc {}", disc_index + 1)
+                                        } else {
+                                            d.label.trim().to_string()
+                                        }
+                                    })
+                                    .unwrap_or_else(|| format!("Disc {}", disc_index + 1));
+                                format!(
+                                    "Staged {file_name} to replace {} ({disc_label}). Save the SD card to apply.",
+                                    game.title
+                                )
+                            } else {
+                                format!(
+                                    "Staged {file_name} to replace {}. Save the SD card to apply.",
+                                    game.title
+                                )
+                            }
+                        } else {
+                            format!("Staged {file_name}. Save the SD card to apply.")
+                        };
+                        Ok(Outcome::ReplacedCardDisc {
+                            card,
+                            game_index,
+                            message,
+                        })
+                    });
                 }
             }
             Message::ChangeDiscLabel(disc_idx, label) => {
@@ -3229,13 +3353,19 @@ impl App {
                     id,
                     slot,
                     vga_override,
+                    fast_boot_override,
                 }) => {
                     if let Some(console) = self.console_by_id_mut(id) {
                         console.cancel_prefetch();
                         let endpoint = console.endpoint.clone();
                         return self.work("Preparing the selected Dreamcast game…", move || {
-                            desktop::launch_with_vga(&endpoint, slot, vga_override)
-                                .map(|message| Outcome::Launched { id, slot, message })
+                            desktop::launch_with_options(
+                                &endpoint,
+                                slot,
+                                vga_override,
+                                fast_boot_override,
+                            )
+                            .map(|message| Outcome::Launched { id, slot, message })
                         });
                     }
                 }
@@ -3746,6 +3876,18 @@ impl App {
                             "Images added to the draft. Save the SD card when ready.",
                             false,
                         );
+                    }
+                    Ok(Outcome::ReplacedCardDisc {
+                        card,
+                        game_index,
+                        message,
+                    }) => {
+                        self.busy = None;
+                        let sel = (game_index < card.games.len()).then_some(game_index);
+                        self.card = Some(card);
+                        self.select_card_game(sel);
+                        self.dirty = true;
+                        self.status(message, false);
                     }
                     Ok(Outcome::CardCoversUpdated {
                         card,
@@ -4878,6 +5020,16 @@ impl App {
                 .style(muted_text),
             );
         }
+        if let Some(fast) = game.fast_boot {
+            col = col.push(
+                text(format!(
+                    "Catalog Fast boot: {}",
+                    if fast { "Fast boot" } else { "Retail BIOS" }
+                ))
+                .size(12)
+                .style(muted_text),
+            );
+        }
 
         if game.favorite {
             col = col.push(text("★ Favorite").size(12).style(warning_text));
@@ -4953,6 +5105,41 @@ impl App {
                 "Effective: On (will patch IP.BIN over VGA cable)"
             } else {
                 "Effective: Off"
+            };
+            col = col.push(text(note).size(11).style(muted_text));
+        }
+
+        col = col.push(text("Fast boot (this launch)").size(12).style(muted_text));
+        col = col.push(
+            pick_list(
+                &FastBootChoice::ALL[..],
+                Some(FastBootChoice::from_option(
+                    console.launch_fast_boot_override,
+                )),
+                Message::LaunchFastBootOverride,
+            )
+            .width(Length::Fill),
+        );
+        if game.wince {
+            col = col.push(
+                text("Windows CE discs always boot via retail BIOS.")
+                    .size(11)
+                    .style(muted_text),
+            );
+        } else {
+            let console_default = console
+                .system
+                .as_ref()
+                .and_then(|s| s.fast_boot)
+                .unwrap_or(false);
+            let effective = console
+                .launch_fast_boot_override
+                .or(game.fast_boot)
+                .unwrap_or(console_default);
+            let note = if effective {
+                "Effective: Fast boot (skips BIOS swirl & license screen)"
+            } else {
+                "Effective: Retail BIOS (region-free auto-applied if needed)"
             };
             col = col.push(text(note).size(11).style(muted_text));
         }
@@ -6246,6 +6433,7 @@ impl App {
         );
 
         let force_vga = sys.and_then(|s| s.force_vga);
+        let fast_boot = sys.and_then(|s| s.fast_boot);
         let games_view = sys.and_then(|s| s.games_view);
         let vga_cable_label = match sys.and_then(|s| s.vga_cable) {
             Some(true) => "VGA cable detected",
@@ -6295,6 +6483,39 @@ impl App {
                 .spacing(8)
                 .align_y(alignment::Vertical::Center),
                 row![
+                    text("Fast boot").size(14).width(140),
+                    text(match fast_boot {
+                        Some(true) => "On (skip intro)",
+                        Some(false) => "Off (retail BIOS)",
+                        None => "Unavailable (older receiver)",
+                    })
+                    .size(14)
+                    .style(muted_text)
+                    .width(Length::Fill),
+                    control(
+                        "On",
+                        Message::SetFastBoot(true),
+                        ready && fast_boot.is_some_and(|v| !v),
+                    )
+                    .style(if fast_boot == Some(true) {
+                        button::primary
+                    } else {
+                        button::secondary
+                    }),
+                    control(
+                        "Off",
+                        Message::SetFastBoot(false),
+                        ready && fast_boot == Some(true),
+                    )
+                    .style(if fast_boot == Some(false) {
+                        button::primary
+                    } else {
+                        button::secondary
+                    }),
+                ]
+                .spacing(8)
+                .align_y(alignment::Vertical::Center),
+                row![
                     text("Default games view").size(14).width(140),
                     pick_list(
                         &GamesLayout::ALL[..],
@@ -6314,7 +6535,7 @@ impl App {
                 ]
                 .spacing(8)
                 .align_y(alignment::Vertical::Center),
-                text("Force VGA patches IP.BIN in RAM when launching non-VGA discs over a VGA cable (not supported on Windows CE discs).")
+                text("Region-free patching is automatic for out-of-region discs. Fast boot skips the BIOS swirl and license screen (Windows CE discs automatically use the retail BIOS). Force VGA patches IP.BIN in RAM when launching non-VGA discs over a VGA cable.")
                     .size(12)
                     .style(muted_text),
             ]
@@ -6483,6 +6704,9 @@ impl App {
             }
             if !game.collections.is_empty() {
                 meta.push(game.collections.join(" · "));
+            }
+            if game.discs.iter().any(|d| d.pending_import().is_some()) {
+                meta.push("Staged".to_owned());
             }
             if !meta.is_empty() {
                 label = label.push(text(meta.join("  ·  ")).size(12).style(muted_text));
@@ -6703,6 +6927,20 @@ impl App {
             .push(text("Game details").size(18))
             .push(text(meta_bits.join(" · ")).size(12).style(muted_text));
 
+        if !game.is_multidisc() {
+            if let Some(pending) = game.discs.first().and_then(|d| d.pending_import()) {
+                let name = pending
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("new image");
+                body = body.push(
+                    text(format!("Pending image: {name}"))
+                        .size(12)
+                        .style(warning_text),
+                );
+            }
+        }
+
         let mut release_bits = Vec::new();
         if let Some(date) = &game.release_date {
             release_bits.push(date.clone());
@@ -6795,10 +7033,19 @@ impl App {
                     Message::ChangeCardForceVga,
                 )
                 .width(Length::Fill),
+            )
+            .push(text("Fast boot").size(13))
+            .push(
+                pick_list(
+                    &FastBootChoice::ALL[..],
+                    Some(FastBootChoice::from_option(game.fast_boot)),
+                    Message::ChangeCardFastBoot,
+                )
+                .width(Length::Fill),
             );
         if game.wince {
             body = body.push(
-                text("Windows CE discs cannot be VGA-patched.")
+                text("Windows CE discs cannot be VGA-patched and always boot via retail BIOS.")
                     .size(12)
                     .style(muted_text),
             );
@@ -6816,24 +7063,44 @@ impl App {
             );
             for (di, disc) in game.discs.iter().enumerate() {
                 let planned_slot = s0 + di as u16;
-                disc_col = disc_col.push(
-                    row![
-                        text(format!("{planned_slot:02}")).size(12).width(24),
-                        text_input("Disc label", &disc.label)
-                            .on_input(move |v| Message::ChangeDiscLabel(di, v))
-                            .width(Length::Fill),
-                        control("↑", Message::MoveCardDisc(di, -1), ready && di > 0)
-                            .style(button::secondary),
-                        control(
-                            "↓",
-                            Message::MoveCardDisc(di, 1),
-                            ready && di + 1 < game.discs.len()
-                        )
+                let mut disc_actions = row![
+                    iced::widget::space::horizontal().width(24),
+                    control("Replace…", Message::ReplaceCardDisc(di), ready)
                         .style(button::secondary),
-                        control("×", Message::RemoveCardDisc(di), ready).style(button::danger),
+                ]
+                .spacing(6)
+                .align_y(alignment::Vertical::Center);
+                if let Some(pending) = disc.pending_import() {
+                    let name = pending
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("new image");
+                    disc_actions =
+                        disc_actions.push(text(format!("→ {name}")).size(11).style(warning_text));
+                }
+                disc_col = disc_col.push(
+                    column![
+                        row![
+                            text(format!("{planned_slot:02}")).size(12).width(24),
+                            text_input("Disc label", &disc.label)
+                                .on_input(move |v| Message::ChangeDiscLabel(di, v))
+                                .width(Length::Fill),
+                            control("↑", Message::MoveCardDisc(di, -1), ready && di > 0)
+                                .style(button::secondary),
+                            control(
+                                "↓",
+                                Message::MoveCardDisc(di, 1),
+                                ready && di + 1 < game.discs.len()
+                            )
+                            .style(button::secondary),
+                            control("×", Message::RemoveCardDisc(di), ready)
+                                .style(button::danger),
+                        ]
+                        .spacing(4)
+                        .align_y(alignment::Vertical::Center),
+                        disc_actions,
                     ]
-                    .spacing(4)
-                    .align_y(alignment::Vertical::Center),
+                    .spacing(4),
                 );
             }
             body = body.push(disc_col);
@@ -6867,15 +7134,28 @@ impl App {
             .spacing(6),
         );
 
-        column![
-            scrollable(body).height(Length::Fill),
+        let footer_actions: Element<'_, Message> = if game.is_multidisc() {
             control("Remove game", Message::RequestRemoveCardGame, ready)
                 .style(button::danger)
-                .width(Length::Fill),
-        ]
-        .spacing(10)
-        .height(Length::Fill)
-        .into()
+                .width(Length::Fill)
+                .into()
+        } else {
+            row![
+                control("Replace image…", Message::ReplaceCardDisc(0), ready)
+                    .style(button::secondary)
+                    .width(Length::Fill),
+                control("Remove game", Message::RequestRemoveCardGame, ready)
+                    .style(button::danger)
+                    .width(Length::Fill),
+            ]
+            .spacing(8)
+            .into()
+        };
+
+        column![scrollable(body).height(Length::Fill), footer_actions]
+            .spacing(10)
+            .height(Length::Fill)
+            .into()
     }
 
     fn confirmation(&self) -> Element<'_, Message> {
@@ -6890,13 +7170,14 @@ impl App {
                     .and_then(|card| card.games.get(*index))
                     .map_or("this game", |game| &game.title)
             ),
-            Confirmation::SaveCard => "Write games and install DreamPilot at slot 01? Existing Redump GDIs will also be converted. Their verified replacements will take the place of the originals to conserve card space. Existing menu files and removed game folders will be kept in a recovery backup.".into(),
+            Confirmation::SaveCard => "Write games and install DreamPilot at slot 01? Existing Redump GDIs will also be converted. Their verified replacements will take the place of the originals to conserve card space. Existing menu files and removed or replaced game folders will be kept in a recovery backup.".into(),
             Confirmation::OpenCard => "Open another card and discard the current unsaved draft?".into(),
             Confirmation::Close(_) => "Close DreamPilot and discard the unsaved draft?".into(),
             Confirmation::LaunchGame {
                 id,
                 slot,
                 vga_override,
+                fast_boot_override,
             } => {
                 let title = self
                     .console_by_id(*id)
@@ -6921,12 +7202,17 @@ impl App {
                     Some(false) => " Force VGA will be skipped for this launch.",
                     None => "",
                 };
+                let fast_note = match fast_boot_override {
+                    Some(true) => " Fast boot will skip the BIOS swirl and license screen.",
+                    Some(false) => " Retail BIOS boot will be used for this launch.",
+                    None => "",
+                };
                 match title {
                     Some(name) => format!(
-                        "Launch {name} (slot {slot:02})?{vga_note} The receiver will exit to the game."
+                        "Launch {name} (slot {slot:02})?{vga_note}{fast_note} The receiver will exit to the game."
                     ),
                     None => format!(
-                        "Launch game in slot {slot:02}?{vga_note} The receiver will exit to the game."
+                        "Launch game in slot {slot:02}?{vga_note}{fast_note} The receiver will exit to the game."
                     ),
                 }
             }

@@ -34,6 +34,12 @@ enum gdemu_force_vga_mode {
     GDEMU_FORCE_VGA_ON = 2,
 };
 
+enum gdemu_fast_boot_mode {
+    GDEMU_FAST_BOOT_DEFAULT = 0,
+    GDEMU_FAST_BOOT_OFF = 1,
+    GDEMU_FAST_BOOT_ON = 2,
+};
+
 enum {
     GDEMU_PERIPH_WINCE = 1u << 0,
     GDEMU_PERIPH_VGA = 1u << 4,
@@ -64,6 +70,7 @@ struct gdemu_game {
     uint8_t vga;
     bool wince;
     uint8_t force_vga;
+    uint8_t fast_boot;
     bool favorite;
     bool has_cover;
     uint16_t *collections;

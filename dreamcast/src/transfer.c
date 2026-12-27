@@ -490,6 +490,7 @@ enum game_list_version {
     GAME_LIST_V2 = 2,
     GAME_LIST_V3 = 3,
     GAME_LIST_V4 = 4,
+    GAME_LIST_V5 = 5,
 };
 
 static void format_flat_disc_title(const struct gdemu_game *game, size_t disc_index,
@@ -512,17 +513,17 @@ static size_t game_list_size(const struct gdemu_game *games, size_t count,
     for(size_t i = 0; i < count; ++i) {
         const struct gdemu_game *game = &games[i];
         size_t dc = gdemu_game_disc_count(game);
-        if(version == GAME_LIST_V3 || version == GAME_LIST_V4) {
+        if(version >= GAME_LIST_V3) {
             size += 2 + strlen(game->title);
             size += 2 + strlen(game->product_id);
             size += 2 + strlen(game->region);
-            if(version == GAME_LIST_V4) {
+            if(version >= GAME_LIST_V4) {
                 size += 2 + strlen(game->version);
                 size += 2 + strlen(game->release_date);
                 size += 2 + strlen(game->maker);
                 size += 4; /* peripherals bitmask (0xFFFFFFFF if unknown) */
             }
-            size += 1 + 2; /* flags + collection_count */
+            size += (version >= GAME_LIST_V5 ? 2 : 1) + 2; /* flags [+ flags2] + collection_count */
             for(size_t j = 0; j < game->collection_count; ++j) {
                 size += 2 + strlen(gdemu_collection_name(game->collections[j]));
                 if(size > MAX_GAME_LIST_SIZE)
@@ -616,11 +617,11 @@ static void handle_game_list(struct connection *connection, enum game_list_versi
     for(size_t i = 0; i < count; ++i) {
         const struct gdemu_game *game = &games[i];
         size_t dc = gdemu_game_disc_count(game);
-        if(version == GAME_LIST_V3 || version == GAME_LIST_V4) {
+        if(version >= GAME_LIST_V3) {
             append_string(&next, game->title);
             append_string(&next, game->product_id);
             append_string(&next, game->region);
-            if(version == GAME_LIST_V4) {
+            if(version >= GAME_LIST_V4) {
                 append_string(&next, game->version);
                 append_string(&next, game->release_date);
                 append_string(&next, game->maker);
@@ -631,6 +632,8 @@ static void handle_game_list(struct connection *connection, enum game_list_versi
                                           (game->wince ? 16u : 0u) |
                                           (((uint32_t)game->force_vga & 3u) << 5));
                 *next++ = flags;
+                if(version >= GAME_LIST_V5)
+                    *next++ = (uint8_t)(game->fast_boot & 3u);
             }
             else {
                 *next++ = (uint8_t)((game->favorite ? 1u : 0u) | (game->has_cover ? 2u : 0u));
@@ -762,13 +765,28 @@ static bool resolve_force_vga(unsigned slot, uint8_t vga_override) {
     return receiver_clock_force_vga_enabled();
 }
 
+static bool resolve_fast_boot(unsigned slot, uint8_t fast_boot_override) {
+    if(fast_boot_override == GDEMU_FAST_BOOT_ON)
+        return true;
+    if(fast_boot_override == GDEMU_FAST_BOOT_OFF)
+        return false;
+    const struct gdemu_game *game = gdemu_game_for_slot((uint16_t)slot);
+    if(game && game->fast_boot == GDEMU_FAST_BOOT_ON)
+        return true;
+    if(game && game->fast_boot == GDEMU_FAST_BOOT_OFF)
+        return false;
+    return receiver_clock_fast_boot_enabled();
+}
+
 /* The caller reserves the launch before starting disc preparation. Local
    launches use a worker so the receiver can animate its progress dialog. */
 static const char *prepare_launch(unsigned slot, uint8_t vga_override,
+                                  uint8_t fast_boot_override,
                                   char *message, size_t message_size) {
     const char *error = gdemu_mount(slot, message, message_size, set_status);
     if(!error)
         error = disc_boot_prepare(resolve_force_vga(slot, vga_override),
+                                  resolve_fast_boot(slot, fast_boot_override),
                                   message, message_size, set_status);
     if(error)
         cancel_launch(error);
@@ -789,13 +807,15 @@ static void finish_launch(bool acknowledged) {
 struct local_launch_args {
     unsigned slot;
     uint8_t vga_override;
+    uint8_t fast_boot_override;
 };
 static struct local_launch_args pending_local_launch;
 
 static void *prepare_local_launch(void *arg) {
     const struct local_launch_args *launch = arg;
     char message[128];
-    if(!prepare_launch(launch->slot, launch->vga_override, message, sizeof(message)))
+    if(!prepare_launch(launch->slot, launch->vga_override, launch->fast_boot_override,
+                       message, sizeof(message)))
         finish_launch(true);
     return NULL;
 }
@@ -811,7 +831,8 @@ static void handle_game_launch(struct connection *connection, uint64_t deadline)
     char error_message[128];
     const char *error = reserve_launch(slot, true);
     if(!error)
-        error = prepare_launch(slot, GDEMU_FORCE_VGA_DEFAULT, error_message, sizeof(error_message));
+        error = prepare_launch(slot, GDEMU_FORCE_VGA_DEFAULT, GDEMU_FAST_BOOT_DEFAULT,
+                               error_message, sizeof(error_message));
     if(error) {
         reply(connection, false, error);
         return;
@@ -826,17 +847,20 @@ static bool all_zero(const uint8_t *bytes, size_t count);
 static void handle_game_launch_ext(struct connection *connection, uint8_t header[HEADER_SIZE],
                                    uint64_t deadline) {
     if(!receive_exact(connection, header + REQUEST_TAG_SIZE, HEADER_SIZE - REQUEST_TAG_SIZE, deadline) ||
-       header[6] > GDEMU_FORCE_VGA_ON || !all_zero(header + 7, HEADER_SIZE - 7) ||
+       header[6] > GDEMU_FORCE_VGA_ON || header[7] > GDEMU_FAST_BOOT_ON ||
+       !all_zero(header + 8, HEADER_SIZE - 8) ||
        (connection->serial && connection->serial->remaining)) {
         reply(connection, false, "Invalid or incomplete GDEMU launch request.");
         return;
     }
     unsigned slot = ((unsigned)header[4] << 8) | header[5];
     uint8_t vga_override = header[6];
+    uint8_t fast_boot_override = header[7];
     char error_message[128];
     const char *error = reserve_launch(slot, true);
     if(!error)
-        error = prepare_launch(slot, vga_override, error_message, sizeof(error_message));
+        error = prepare_launch(slot, vga_override, fast_boot_override,
+                               error_message, sizeof(error_message));
     if(error) {
         reply(connection, false, error);
         return;
@@ -896,6 +920,18 @@ static bool select_force_vga(bool enabled, char *message, size_t message_size) {
         snprintf(message, message_size, "Force VGA %s and saved.", state);
     else
         snprintf(message, message_size, "Force VGA %s for this session. %s",
+                 state, receiver_settings_error(result));
+    set_status(message);
+    return result == RECEIVER_SETTINGS_OK;
+}
+
+static bool select_fast_boot(bool enabled, char *message, size_t message_size) {
+    enum receiver_settings_status result = receiver_clock_set_fast_boot(enabled);
+    const char *state = enabled ? "enabled" : "disabled";
+    if(result == RECEIVER_SETTINGS_OK)
+        snprintf(message, message_size, "Fast boot %s and saved.", state);
+    else
+        snprintf(message, message_size, "Fast boot %s for this session. %s",
                  state, receiver_settings_error(result));
     set_status(message);
     return result == RECEIVER_SETTINGS_OK;
@@ -1294,7 +1330,7 @@ static void format_system_state(char *out, size_t size) {
              "id=%s net=%s net_ready=%u waiting_dial=%u modem_conn=%u ip=%s "
              "serial=%s gdemu=%u ntp=%u clock=%s time=%s zone=%s cp=%s "
              "cp_status=%s bios=%u lang=%u stereo=%u autostart=%u "
-             "vga_cable=%u force_vga=%u games_view=%u",
+             "vga_cable=%u force_vga=%u fast_boot=%u games_view=%u",
              id_hex, net_kind, net_ready ? 1u : 0u, waiting_dial ? 1u : 0u,
              modem_conn ? 1u : 0u, ip, serial_kind, gdemu_available() ? 1u : 0u,
              clock_snap.ntp_enabled ? 1u : 0u, clock_kind, time_buf,
@@ -1302,7 +1338,8 @@ static void format_system_state(char *out, size_t size) {
              cp_status, sys_avail ? 1u : 0u, sys_avail ? sys.language : 0u,
              sys_avail && sys.stereo ? 1u : 0u, sys_avail && sys.autostart ? 1u : 0u,
              vid_check_cable() == CT_VGA ? 1u : 0u,
-             clock_snap.force_vga ? 1u : 0u, (unsigned)clock_snap.games_layout);
+             clock_snap.force_vga ? 1u : 0u, clock_snap.fast_boot ? 1u : 0u,
+             (unsigned)clock_snap.games_layout);
     if(written < 0 || (size_t)written >= size)
         return;
     size_t pos = (size_t)written;
@@ -1541,6 +1578,20 @@ static void handle_system_request(struct connection *connection, uint8_t header[
             return;
         }
         pending_ui_games_layout = (int)header[5];
+        format_system_state(state, sizeof(state));
+        reply(connection, true, state);
+        return;
+    }
+    if(sub == 11) {
+        if(header[5] > 1 || !all_zero(header + 6, HEADER_SIZE - 6)) {
+            reply(connection, false, "Invalid Fast Boot request.");
+            return;
+        }
+        bool ok = select_fast_boot(header[5] == 1, message, sizeof(message));
+        if(!ok) {
+            reply(connection, false, message);
+            return;
+        }
         format_system_state(state, sizeof(state));
         reply(connection, true, state);
         return;
@@ -1948,6 +1999,16 @@ static void handle_request_body(struct connection *connection, uint8_t header[HE
     }
     if(!memcmp(header, "VMUA", REQUEST_TAG_SIZE)) {
         handle_appearance_request(connection, header, deadline);
+        return;
+    }
+    if(!memcmp(header, "GDM5", REQUEST_TAG_SIZE)) {
+        const uint8_t padding[HEADER_SIZE - REQUEST_TAG_SIZE] = {0};
+        if(!receive_exact(connection, header + REQUEST_TAG_SIZE, sizeof(padding), deadline) ||
+           memcmp(header + REQUEST_TAG_SIZE, padding, sizeof(padding))) {
+            reply(connection, false, "Invalid or incomplete game catalog request.");
+            return;
+        }
+        handle_game_list(connection, GAME_LIST_V5);
         return;
     }
     if(!memcmp(header, "GDM4", REQUEST_TAG_SIZE)) {
@@ -2528,6 +2589,8 @@ static void build_ui_snapshot(struct receiver_ui_snapshot *snapshot,
     snapshot->vga_cable = vid_check_cable() == CT_VGA;
     snapshot->force_vga = clock_snap.force_vga;
     snapshot->force_vga_saved = clock_snap.force_vga_saved;
+    snapshot->fast_boot = clock_snap.fast_boot;
+    snapshot->fast_boot_saved = clock_snap.fast_boot_saved;
     snapshot->default_games_layout = clock_snap.games_layout;
     snapshot->default_games_layout_saved = clock_snap.games_layout_saved;
     mutex_lock(&settings_lock);
@@ -2737,6 +2800,11 @@ int main(void) {
             receiver_ui_draw(&ui, &snapshot);
             /* Give the TCP listener time to close after delivering its reply. */
             thd_sleep(250);
+            if(modem) {
+                if(modem_is_connected())
+                    ppp_shutdown();
+                modem_shutdown();
+            }
             disc_boot_execute();
         }
         if(ready_to_exit_bios) {
@@ -2772,6 +2840,7 @@ int main(void) {
                 receiver_ui_draw(&ui, &snapshot);
                 pending_local_launch.slot = event.slot;
                 pending_local_launch.vga_override = event.vga_override;
+                pending_local_launch.fast_boot_override = event.fast_boot_override;
                 if(!thd_create(true, prepare_local_launch, &pending_local_launch))
                     cancel_launch("Could not start disc preparation. Retry.");
             }
@@ -2819,6 +2888,10 @@ int main(void) {
         else if(event.action == UI_ACTION_FORCE_VGA) {
             char message[128];
             select_force_vga(event.slot != 0, message, sizeof(message));
+        }
+        else if(event.action == UI_ACTION_FAST_BOOT) {
+            char message[128];
+            select_fast_boot(event.slot != 0, message, sizeof(message));
         }
         else if(event.action == UI_ACTION_GAMES_LAYOUT) {
             char message[128];

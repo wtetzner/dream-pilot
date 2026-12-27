@@ -66,6 +66,14 @@ pub(super) enum Command {
         #[arg(long, conflicts_with = "force_vga")]
         no_force_vga: bool,
 
+        /// Fast boot (skip BIOS swirl and Sega license screen) for this launch.
+        #[arg(long, conflicts_with = "no_fast_boot")]
+        fast_boot: bool,
+
+        /// Disable Fast Boot (use retail BIOS boot) for this launch even if enabled.
+        #[arg(long, conflicts_with = "fast_boot")]
+        no_fast_boot: bool,
+
         /// Numbered SD card slot or exact game title (case-insensitive).
         #[arg(value_name = "SLOT|TITLE", value_parser = LaunchTarget::parse)]
         target: LaunchTarget,
@@ -118,6 +126,7 @@ pub(super) struct Game {
     pub vga: Option<bool>,
     pub wince: bool,
     pub force_vga: Option<bool>,
+    pub fast_boot: Option<bool>,
     pub favorite: bool,
     pub has_cover: bool,
     pub collections: Vec<String>,
@@ -228,6 +237,7 @@ fn parse_catalog_version(mut payload: &[u8], metadata: bool) -> Result<Vec<Game>
             vga: None,
             wince: false,
             force_vga: None,
+            fast_boot: None,
             favorite,
             has_cover: false,
             collections,
@@ -241,15 +251,15 @@ fn parse_catalog_version(mut payload: &[u8], metadata: bool) -> Result<Vec<Game>
     Ok(games)
 }
 
-fn parse_catalog_v3_or_v4(mut payload: &[u8], v4: bool) -> Result<Vec<Game>, String> {
+fn parse_catalog_grouped(mut payload: &[u8], version: u8) -> Result<Vec<Game>, String> {
     let mut games = Vec::new();
     let mut slots = HashSet::new();
     while !payload.is_empty() {
         let title = take_text(&mut payload)?;
         let product_id = take_optional_text(&mut payload, 15)?;
         let region = take_optional_text(&mut payload, 7)?;
-        let (version, release_date, maker, peripherals) = if v4 {
-            let version = take_optional_text(&mut payload, 15)?;
+        let (version_str, release_date, maker, peripherals) = if version >= 4 {
+            let ver = take_optional_text(&mut payload, 15)?;
             let release_date = take_optional_text(&mut payload, 15)?;
             let maker = take_optional_text(&mut payload, 31)?;
             let [p0, p1, p2, p3, rest @ ..] = payload else {
@@ -258,16 +268,33 @@ fn parse_catalog_v3_or_v4(mut payload: &[u8], v4: bool) -> Result<Vec<Game>, Str
             let raw = u32::from_be_bytes([*p0, *p1, *p2, *p3]);
             payload = rest;
             let periph = (raw != u32::MAX).then_some(raw);
-            (version, release_date, maker, periph)
+            (ver, release_date, maker, periph)
         } else {
             (None, None, None, None)
         };
-        let [flags, col_hi, col_lo, rest @ ..] = payload else {
+        let [flags, rest @ ..] = payload else {
+            return Err("Dreamcast returned incomplete GDEMU game metadata".into());
+        };
+        payload = rest;
+        let fast_boot = if version >= 5 {
+            let [flags2, rest @ ..] = payload else {
+                return Err("Dreamcast returned incomplete GDEMU v5 game metadata".into());
+            };
+            payload = rest;
+            match *flags2 & 3 {
+                1 => Some(false),
+                2 => Some(true),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        let [col_hi, col_lo, rest @ ..] = payload else {
             return Err("Dreamcast returned incomplete GDEMU game metadata".into());
         };
         let favorite = (*flags & 1) != 0;
         let has_cover = (*flags & 2) != 0;
-        let (vga, wince, force_vga) = if v4 {
+        let (vga, wince, force_vga) = if version >= 4 {
             let vga = match (*flags >> 2) & 3 {
                 1 => Some(false),
                 2 => Some(true),
@@ -322,13 +349,14 @@ fn parse_catalog_v3_or_v4(mut payload: &[u8], v4: bool) -> Result<Vec<Game>, Str
             title,
             product_id,
             region,
-            version,
+            version: version_str,
             release_date,
             maker,
             peripherals,
             vga,
             wince,
             force_vga,
+            fast_boot,
             favorite,
             has_cover,
             collections,
@@ -340,11 +368,15 @@ fn parse_catalog_v3_or_v4(mut payload: &[u8], v4: bool) -> Result<Vec<Game>, Str
 
 #[cfg(test)]
 fn parse_catalog_v3(payload: &[u8]) -> Result<Vec<Game>, String> {
-    parse_catalog_v3_or_v4(payload, false)
+    parse_catalog_grouped(payload, 3)
 }
 
 fn parse_catalog_v4(payload: &[u8]) -> Result<Vec<Game>, String> {
-    parse_catalog_v3_or_v4(payload, true)
+    parse_catalog_grouped(payload, 4)
+}
+
+fn parse_catalog_v5(payload: &[u8]) -> Result<Vec<Game>, String> {
+    parse_catalog_grouped(payload, 5)
 }
 
 fn parse_catalog(payload: &[u8]) -> Result<Vec<Game>, String> {
@@ -381,13 +413,13 @@ fn list_v3(receiver: &mut Endpoint) -> Result<Vec<Game>, String> {
     request[..4].copy_from_slice(b"GDM3");
     let input = files::send_request(receiver.connect()?, &request)?;
     match files::read_payload(input, 4 * 1024 * 1024, false) {
-        Ok((payload, _)) => parse_catalog_v3_or_v4(&payload, false),
+        Ok((payload, _)) => parse_catalog_grouped(&payload, 3),
         Err(error) if is_legacy_unsupported(&error) => list_v2(receiver),
         Err(error) => Err(error),
     }
 }
 
-pub(super) fn list_detailed(receiver: &mut Endpoint) -> Result<Vec<Game>, String> {
+fn list_v4(receiver: &mut Endpoint) -> Result<Vec<Game>, String> {
     let mut request = [0; crate::HEADER_SIZE];
     request[..4].copy_from_slice(b"GDM4");
     let input = files::send_request(receiver.connect()?, &request)?;
@@ -395,6 +427,17 @@ pub(super) fn list_detailed(receiver: &mut Endpoint) -> Result<Vec<Game>, String
         Ok((payload, _)) => parse_catalog_v4(&payload),
         // Earlier receivers interpret an unknown padded tag as a VMU upload.
         Err(error) if is_legacy_unsupported(&error) => list_v3(receiver),
+        Err(error) => Err(error),
+    }
+}
+
+pub(super) fn list_detailed(receiver: &mut Endpoint) -> Result<Vec<Game>, String> {
+    let mut request = [0; crate::HEADER_SIZE];
+    request[..4].copy_from_slice(b"GDM5");
+    let input = files::send_request(receiver.connect()?, &request)?;
+    match files::read_payload(input, 4 * 1024 * 1024, false) {
+        Ok((payload, _)) => parse_catalog_v5(&payload),
+        Err(error) if is_legacy_unsupported(&error) => list_v4(receiver),
         Err(error) => Err(error),
     }
 }
@@ -445,28 +488,45 @@ fn launch_request(slot: u16) -> [u8; 6] {
     request
 }
 
-fn launch_ext_request(slot: u16, force_vga: bool) -> [u8; crate::HEADER_SIZE] {
+fn launch_ext_request(
+    slot: u16,
+    vga_override: Option<bool>,
+    fast_boot_override: Option<bool>,
+) -> [u8; crate::HEADER_SIZE] {
     let mut request = [0u8; crate::HEADER_SIZE];
     request[..4].copy_from_slice(b"GDMX");
     request[4..6].copy_from_slice(&slot.to_be_bytes());
-    request[6] = if force_vga { 2 } else { 1 };
+    request[6] = match vga_override {
+        None => 0,
+        Some(false) => 1,
+        Some(true) => 2,
+    };
+    request[7] = match fast_boot_override {
+        None => 0,
+        Some(false) => 1,
+        Some(true) => 2,
+    };
     request
 }
 
-pub(super) fn launch_with_vga(
+pub(super) fn launch_with_options(
     receiver: &mut Endpoint,
     slot: u16,
     vga_override: Option<bool>,
+    fast_boot_override: Option<bool>,
 ) -> Result<String, String> {
     if !(1..=MAX_SLOT).contains(&slot) {
         return Err("expected a GDEMU slot between 1 and 9999".into());
     }
-    if let Some(force_vga) = vga_override {
-        let input = files::send_request(receiver.connect()?, &launch_ext_request(slot, force_vga))?;
+    if vga_override.is_some() || fast_boot_override.is_some() {
+        let input = files::send_request(
+            receiver.connect()?,
+            &launch_ext_request(slot, vga_override, fast_boot_override),
+        )?;
         return match read_reply(input) {
             Ok(msg) => Ok(msg),
             Err(error) if is_legacy_unsupported(&error) => Err(
-                "This Dreamcast receiver does not support Force VGA launch overrides. Update the receiver.".into(),
+                "This Dreamcast receiver does not support launch option overrides. Update the receiver.".into(),
             ),
             Err(error) => Err(error),
         };
@@ -582,6 +642,8 @@ pub(super) fn execute(command: &Command, mut output: impl Write) -> Result<(), S
             disc,
             force_vga,
             no_force_vga,
+            fast_boot,
+            no_fast_boot,
             target,
         } => {
             let mut receiver = connection::select(options)?;
@@ -617,7 +679,14 @@ pub(super) fn execute(command: &Command, mut output: impl Write) -> Result<(), S
             } else {
                 None
             };
-            let message = launch_with_vga(&mut receiver, slot, vga_override)?;
+            let fast_boot_override = if *fast_boot {
+                Some(true)
+            } else if *no_fast_boot {
+                Some(false)
+            } else {
+                None
+            };
+            let message = launch_with_options(&mut receiver, slot, vga_override, fast_boot_override)?;
             writeln!(output, "{message}")
                 .map_err(|error| format!("writing launch status: {error}"))?;
         }
@@ -749,13 +818,35 @@ mod tests {
         assert_eq!(g.vga, Some(false));
         assert!(!g.wince);
         assert_eq!(g.force_vga, Some(true));
+        assert_eq!(g.fast_boot, None);
         assert!(g.favorite && g.has_cover);
 
-        let ext = launch_ext_request(5, true);
-        assert_eq!(&ext[..7], b"GDMX\0\x05\x02");
-        assert!(ext[7..].iter().all(|&b| b == 0));
-        let ext_off = launch_ext_request(5, false);
-        assert_eq!(&ext_off[..7], b"GDMX\0\x05\x01");
+        // V5 adds flags2 byte (fast_boot = ON -> 2) right after flags.
+        let mut v5_payload = Vec::new();
+        push_str(&mut v5_payload, "Hydro Thunder");
+        push_str(&mut v5_payload, "T-9701N");
+        push_str(&mut v5_payload, "U");
+        push_str(&mut v5_payload, "V1.002");
+        push_str(&mut v5_payload, "1999-08-19");
+        push_str(&mut v5_payload, "MIDWAY");
+        v5_payload.extend_from_slice(&0x0000_0a00u32.to_be_bytes());
+        v5_payload.push(1 | 2 | (1 << 2) | (2 << 5));
+        v5_payload.push(2); // fast_boot = ON
+        v5_payload.extend_from_slice(&0u16.to_be_bytes());
+        v5_payload.push(1);
+        v5_payload.extend_from_slice(&5u16.to_be_bytes());
+        v5_payload.push(1);
+        push_str(&mut v5_payload, "Disc 1");
+        let v5_games = parse_catalog_v5(&v5_payload).unwrap();
+        assert_eq!(v5_games[0].fast_boot, Some(true));
+
+        let ext = launch_ext_request(5, Some(true), None);
+        assert_eq!(&ext[..8], b"GDMX\0\x05\x02\0");
+        assert!(ext[8..].iter().all(|&b| b == 0));
+        let ext_off = launch_ext_request(5, Some(false), Some(true));
+        assert_eq!(&ext_off[..8], b"GDMX\0\x05\x01\x02");
+        let ext_fast_only = launch_ext_request(5, None, Some(false));
+        assert_eq!(&ext_fast_only[..8], b"GDMX\0\x05\0\x01");
     }
 
     #[test]

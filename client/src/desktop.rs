@@ -56,10 +56,11 @@ pub(super) fn game_cover(
     games::fetch_cover(&mut endpoint.clone(), game_index)
 }
 
-pub(super) fn launch_with_vga(
+pub(super) fn launch_with_options(
     endpoint: &Endpoint,
     slot: u16,
     vga_override: Option<bool>,
+    fast_boot_override: Option<bool>,
 ) -> Result<String, String> {
-    games::launch_with_vga(&mut endpoint.clone(), slot, vga_override)
+    games::launch_with_options(&mut endpoint.clone(), slot, vga_override, fast_boot_override)
 }

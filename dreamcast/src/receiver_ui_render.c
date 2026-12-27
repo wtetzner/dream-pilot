@@ -543,8 +543,8 @@ static void draw_games_options(const struct receiver_ui *ui,
     for(size_t i = 0; i < WIDTH * STATUS_TOP; ++i)
         framebuffer[i] = (framebuffer[i] & 0xf7de) >> 1;
 
-    const int w = 486, h = 266;
-    const int x = (WIDTH - w) / 2, y = 116;
+    const int w = 486, h = 286;
+    const int x = (WIDTH - w) / 2, y = 96;
     rounded_box(x + 3, y + 5, w, h, RGB(5, 8, 13));
     card(x, y, w, h, true);
     text_at(x + 16, y + 10, 240, UI_FONT_BODY, primary, "View, Sort & Quick Jump");
@@ -600,13 +600,13 @@ static void draw_games_options(const struct receiver_ui *ui,
         text_at(x + 18, r0y + 31, w - 36, UI_FONT_SMALL, r0_active ? accent : muted, preview);
     }
 
-    /* Rows 1..4: View, Sort, Filter, Force VGA */
-    const int base_y = y + 106;
-    const int row_h = 34;
-    for(unsigned r = 1; r <= 4; ++r) {
-        if(r == 4 && !ui->visible_count)
+    /* Rows 1..5: View, Sort, Filter, Force VGA, Fast Boot */
+    const int base_y = y + 104;
+    const int row_h = 32;
+    for(unsigned r = 1; r <= 5; ++r) {
+        if(r >= 4 && !ui->visible_count)
             break;
-        int ry = base_y + (int)(r - 1) * (row_h + 4);
+        int ry = base_y + (int)(r - 1) * (row_h + 3);
         bool active = ui->games_options_row == r;
         if(active) {
             rounded_box(x + 8, ry, w - 16, row_h, selection);
@@ -651,8 +651,32 @@ static void draw_games_options(const struct receiver_ui *ui,
                 val_color = active ? accent : muted;
             }
         }
-        text_at(x + 18, ry + 5, 196, UI_FONT_BODY, active ? primary : muted, label);
-        text_right(x + 216, ry + 5, w - 234, UI_FONT_BODY, val_color, val);
+        else if(r == 5) {
+            label = "Fast boot (launch)";
+            const struct gdemu_game *g = (ui->selected < ui->visible_count &&
+                                          ui->visible[ui->selected] < count) ?
+                &games[ui->visible[ui->selected]] : NULL;
+            if(g && g->wince) {
+                snprintf(val, sizeof(val), "BIOS (WinCE)");
+                val_color = muted;
+            }
+            else if(ui->launch_fast_boot_override == GDEMU_FAST_BOOT_ON) {
+                snprintf(val, sizeof(val), "<  Force On  >");
+                val_color = green;
+            }
+            else if(ui->launch_fast_boot_override == GDEMU_FAST_BOOT_OFF) {
+                snprintf(val, sizeof(val), "<  Force Off  >");
+                val_color = amber;
+            }
+            else {
+                bool auto_on = g && g->fast_boot != GDEMU_FAST_BOOT_DEFAULT ?
+                    (g->fast_boot == GDEMU_FAST_BOOT_ON) : snapshot->fast_boot;
+                snprintf(val, sizeof(val), "<  Auto (%s)  >", auto_on ? "On" : "Off");
+                val_color = active ? accent : muted;
+            }
+        }
+        text_at(x + 18, ry + 4, 196, UI_FONT_BODY, active ? primary : muted, label);
+        text_right(x + 216, ry + 4, w - 234, UI_FONT_BODY, val_color, val);
     }
 }
 
@@ -2423,6 +2447,12 @@ static void draw_system_overview(const struct receiver_ui *ui,
                            active, false);
                 break;
             }
+            case UI_SYSTEM_FAST_BOOT:
+                system_row(y, "Fast boot",
+                           snapshot->fast_boot ? "On (skip intro)" : "Off (retail BIOS)",
+                           snapshot->fast_boot ? green : muted,
+                           active, false);
+                break;
             case UI_SYSTEM_GAMES_VIEW:
                 system_row(y, "Default games view",
                            receiver_ui_layout_name(snapshot->default_games_layout),
@@ -2807,7 +2837,8 @@ static void footer(const struct receiver_ui *ui, const struct receiver_ui_snapsh
                                          ui->system_selected == UI_SYSTEM_CHECKPOINT ||
                                          ui->system_selected == UI_SYSTEM_AUDIO ||
                                          ui->system_selected == UI_SYSTEM_AUTOSTART ||
-                                         ui->system_selected == UI_SYSTEM_FORCE_VGA;
+                                         ui->system_selected == UI_SYSTEM_FORCE_VGA ||
+                                         ui->system_selected == UI_SYSTEM_FAST_BOOT;
                         const char *act = ui->system_selected == UI_SYSTEM_GAMES_VIEW ? "Cycle" :
                                           is_toggle ? "Toggle" : "Select";
                         x = control(x, "A", act);
@@ -2928,7 +2959,8 @@ static bool same_view(const struct receiver_ui *ui) {
                !strcmp(last_ui.text_edit_error, ui->text_edit_error);
     if(last_ui.games_view != ui->games_view || last_ui.filter != ui->filter ||
        last_ui.games_layout != ui->games_layout || last_ui.game_sort != ui->game_sort ||
-       last_ui.launch_vga_override != ui->launch_vga_override)
+       last_ui.launch_vga_override != ui->launch_vga_override ||
+       last_ui.launch_fast_boot_override != ui->launch_fast_boot_override)
         return false;
     if(ui->games_view == UI_GAMES_COLLECTIONS)
         return last_ui.filter_selected == ui->filter_selected &&

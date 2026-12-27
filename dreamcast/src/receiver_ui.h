@@ -118,9 +118,10 @@ enum receiver_ui_system_item {
     UI_SYSTEM_AUDIO = 7,
     UI_SYSTEM_AUTOSTART = 8,
     UI_SYSTEM_FORCE_VGA = 9,
-    UI_SYSTEM_GAMES_VIEW = 10,
-    UI_SYSTEM_EXIT_BIOS = 11,
-    UI_SYSTEM_ITEM_COUNT = 12,
+    UI_SYSTEM_FAST_BOOT = 10,
+    UI_SYSTEM_GAMES_VIEW = 11,
+    UI_SYSTEM_EXIT_BIOS = 12,
+    UI_SYSTEM_ITEM_COUNT = 13,
 };
 
 enum receiver_ui_key {
@@ -161,6 +162,7 @@ enum receiver_ui_action {
     UI_ACTION_CONSOLE_NAME,
     UI_ACTION_HOSTNAME,
     UI_ACTION_FORCE_VGA,
+    UI_ACTION_FAST_BOOT,
     UI_ACTION_GAMES_LAYOUT,
     UI_ACTION_EXIT_BIOS,
 };
@@ -180,6 +182,7 @@ struct receiver_ui_event {
     enum target_operation operation;
     bool replace;
     uint8_t vga_override;
+    uint8_t fast_boot_override;
     struct target_appearance appearance;
     bool clear_icondata;
     struct receiver_clock_time clock_time;
@@ -197,6 +200,7 @@ struct receiver_ui {
     unsigned games_options_row;
     size_t jump_selected;
     uint8_t launch_vga_override;
+    uint8_t launch_fast_boot_override;
     size_t disc_selected, disc_scroll;
     size_t visible_count;
     uint16_t visible[GDEMU_MAX_SLOT - 1u];
@@ -266,6 +270,7 @@ struct receiver_ui_snapshot {
     enum receiver_settings_status checkpoint_status;
     bool vga_cable;
     bool force_vga, force_vga_saved;
+    bool fast_boot, fast_boot_saved;
     uint8_t default_games_layout;
     bool default_games_layout_saved;
     bool system_settings_available;

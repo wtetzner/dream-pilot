@@ -11,7 +11,7 @@ else
 CLIENT := dream-pilot
 endif
 
-.PHONY: all disc receiver toolchain client push check check-receiver-ui check-gdrom-command check-vmu-target check-receiver-clock check-receiver-settings
+.PHONY: all disc receiver toolchain client push check check-receiver-ui check-gdrom-command check-vmu-target check-receiver-clock check-receiver-settings check-disc-boot
 
 all: disc client
 
@@ -88,3 +88,8 @@ check-receiver-settings:
 	mkdir -p "$(BUILD)"
 	"$(HOST_CC)" -std=c11 -Wall -Wextra -Werror -I$(DREAMCAST_SRC) -I$(DREAMCAST_TESTS)/receiver-settings-stubs $(DREAMCAST_SRC)/receiver_settings.c $(DREAMCAST_SRC)/receiver_timezones.c $(DREAMCAST_TESTS)/receiver_settings.c -o "$(BUILD)/receiver-settings-test"
 	"$(BUILD)/receiver-settings-test"
+
+check-disc-boot:
+	mkdir -p "$(BUILD)"
+	"$(HOST_CC)" -std=c11 -Wall -Wextra -Werror -DDISC_BOOT_HOST_TEST -I$(DREAMCAST_SRC) -I$(DREAMCAST_TESTS)/disc-boot-stubs $(DREAMCAST_SRC)/disc_boot.c $(DREAMCAST_TESTS)/disc_boot.c -o "$(BUILD)/disc-boot-test"
+	"$(BUILD)/disc-boot-test"

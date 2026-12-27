@@ -41,6 +41,15 @@ pub(super) struct CardDisc {
     source: Source,
 }
 
+impl CardDisc {
+    pub fn pending_import(&self) -> Option<&Path> {
+        match &self.source {
+            Source::Import(path) => Some(path.as_path()),
+            Source::Existing(_) => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub(super) struct CardCover {
     pub rgba: RgbaImage,
@@ -105,6 +114,7 @@ pub(super) struct CardGame {
     pub vga: Option<bool>,
     pub wince: bool,
     pub force_vga: Option<bool>,
+    pub fast_boot: Option<bool>,
     pub favorite: bool,
     pub collections: Vec<String>,
     pub discs: Vec<CardDisc>,
@@ -181,6 +191,8 @@ struct CatalogGame {
     wince: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     force_vga: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    fast_boot: Option<bool>,
     #[serde(default)]
     favorite: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -1238,6 +1250,7 @@ impl Card {
                 vga,
                 wince,
                 force_vga: entry.force_vga,
+                fast_boot: entry.fast_boot,
                 favorite: entry.favorite,
                 collections: entry.collections,
                 discs,
@@ -1265,6 +1278,7 @@ impl Card {
                 vga: meta.vga,
                 wince: meta.wince,
                 force_vga: None,
+                fast_boot: None,
                 favorite: false,
                 collections: Vec::new(),
                 discs: vec![CardDisc {
@@ -1434,6 +1448,7 @@ impl Card {
                     vga: info.meta.vga,
                     wince: info.meta.wince,
                     force_vga: None,
+                    fast_boot: None,
                     favorite: false,
                     collections: Vec::new(),
                     discs: vec![new_disc],
@@ -1620,6 +1635,9 @@ impl Card {
                     if combined.force_vga.is_none() {
                         combined.force_vga = other.force_vga;
                     }
+                    if combined.fast_boot.is_none() {
+                        combined.fast_boot = other.fast_boot;
+                    }
                     let single_other = other.discs.len() == 1;
                     for mut d in other.discs {
                         if single_other {
@@ -1692,6 +1710,9 @@ impl Card {
         if g.force_vga.is_none() {
             g.force_vga = other_game.force_vga;
         }
+        if g.fast_boot.is_none() {
+            g.fast_boot = other_game.fast_boot;
+        }
         g.discs.extend(other_game.discs);
         normalize_disc_numbers(&mut g.discs);
         Ok(new_target)
@@ -1730,6 +1751,7 @@ impl Card {
                     vga: game.vga,
                     wince: game.wince,
                     force_vga: game.force_vga,
+                    fast_boot: game.fast_boot,
                     favorite: game.favorite,
                     collections: game.collections.clone(),
                     discs: vec![disc],
@@ -1776,6 +1798,74 @@ impl Card {
         game.discs.remove(disc_index);
         normalize_disc_numbers(&mut game.discs);
         Ok(false)
+    }
+
+    /// Replace the disc image for a single disc slot in-place, preserving slot
+    /// order, user-edited metadata (title, favorite, collections, Force VGA,
+    /// disc label), and existing cover art.
+    pub fn replace_disc(
+        &mut self,
+        game_index: usize,
+        disc_index: usize,
+        path: &Path,
+    ) -> Result<(), String> {
+        if game_index >= self.games.len() {
+            return Err("Invalid game index".into());
+        }
+        if disc_index >= self.games[game_index].discs.len() {
+            return Err("Invalid disc index".into());
+        }
+        let canonical = path.canonicalize().map_err(|err| error(path, err))?;
+        let info = inspect_import(&canonical)?;
+
+        let game = &mut self.games[game_index];
+        game.discs[disc_index].source = Source::Import(canonical);
+
+        let has_ip_meta = info.meta != DiscMeta::default();
+        if game.discs.len() == 1 || disc_index == 0 {
+            if has_ip_meta {
+                game.product_id = info.meta.product_id;
+                game.region = info.meta.region;
+                game.version = info.meta.version;
+                game.release_date = info.meta.release_date;
+                game.maker = info.meta.maker;
+                game.peripherals = info.meta.peripherals;
+                game.vga = info.meta.vga;
+                if game.discs.len() == 1 {
+                    game.wince = info.meta.wince;
+                } else {
+                    game.wince |= info.meta.wince;
+                }
+            }
+        } else {
+            if game.product_id.is_none() {
+                game.product_id = info.meta.product_id;
+            }
+            if game.region.is_none() {
+                game.region = info.meta.region;
+            }
+            if game.version.is_none() {
+                game.version = info.meta.version;
+            }
+            if game.release_date.is_none() {
+                game.release_date = info.meta.release_date;
+            }
+            if game.maker.is_none() {
+                game.maker = info.meta.maker;
+            }
+            if game.peripherals.is_none() {
+                game.peripherals = info.meta.peripherals;
+            }
+            if game.vga.is_none() {
+                game.vga = info.meta.vga;
+            }
+            game.wince |= info.meta.wince;
+        }
+
+        if game.cover.is_none() {
+            game.cover = info.cover.as_ref().map(CardCover::from_rgba);
+        }
+        Ok(())
     }
 
     pub fn set_disc_label(&mut self, game_index: usize, disc_index: usize, label: String) {
@@ -2127,6 +2217,7 @@ impl Card {
                 vga: game.vga,
                 wince: game.wince,
                 force_vga: game.force_vga,
+                fast_boot: game.fast_boot,
                 favorite: game.favorite,
                 collections: game
                     .collections
@@ -3377,10 +3468,13 @@ mod tests {
         assert_eq!(g.vga, Some(false));
         assert!(!g.wince);
         assert_eq!(g.force_vga, None);
+        assert_eq!(g.fast_boot, None);
         g.force_vga = Some(true);
+        g.fast_boot = Some(true);
 
         let saved = card.save_with(Path::new("unused"), fake_menu).unwrap();
         assert_eq!(saved.games[0].force_vga, Some(true));
+        assert_eq!(saved.games[0].fast_boot, Some(true));
         let reloaded = Card::scan(&root.0).unwrap();
         assert_eq!(reloaded.games[0].version.as_deref(), Some("V1.002"));
         assert_eq!(reloaded.games[0].release_date.as_deref(), Some("1999-08-19"));
@@ -3389,5 +3483,117 @@ mod tests {
         assert_eq!(reloaded.games[0].vga, Some(false));
         assert!(!reloaded.games[0].wince);
         assert_eq!(reloaded.games[0].force_vga, Some(true));
+        assert_eq!(reloaded.games[0].fast_boot, Some(true));
+    }
+
+    #[test]
+    fn replace_disc_swaps_image_in_place_and_preserves_order_and_metadata() {
+        let root = TestDir::new();
+        let src = TestDir::new();
+        cdi(&root.0, 1, "Old menu");
+        cdi(&root.0, 2, "First Game");
+        cdi(&root.0, 3, "Original Middle");
+        cdi(&root.0, 4, "Last Game");
+
+        let replacement = src.0.join("patched_middle.cdi");
+        write_text(&replacement, "Patched Middle Image").unwrap();
+
+        let mut draft = Card::scan(&root.0).unwrap();
+        assert_eq!(draft.games.len(), 3);
+        draft.games[1].title = "Custom Middle Title".into();
+        draft.games[1].favorite = true;
+        draft.games[1].collections = vec!["Favorites".into(), "RPG".into()];
+        draft.games[1].force_vga = Some(false);
+        draft.games[1].fast_boot = Some(true);
+
+        draft.replace_disc(1, 0, &replacement).unwrap();
+        assert_eq!(draft.games.len(), 3);
+        assert_eq!(draft.games[1].first_slot(), 3);
+        assert_eq!(draft.games[1].title, "Custom Middle Title");
+        assert!(draft.games[1].favorite);
+        assert_eq!(draft.games[1].collections, ["Favorites", "RPG"]);
+        assert_eq!(draft.games[1].force_vga, Some(false));
+        assert_eq!(draft.games[1].fast_boot, Some(true));
+        assert!(draft.games[1].discs[0].pending_import().is_some());
+
+        let saved = draft.save_with(Path::new("unused"), fake_menu).unwrap();
+        assert_eq!(saved.games.len(), 3);
+        assert_eq!(saved.games[0].first_slot(), 2);
+        assert_eq!(saved.games[1].first_slot(), 3);
+        assert_eq!(saved.games[2].first_slot(), 4);
+        assert_eq!(saved.games[1].title, "Custom Middle Title");
+        assert!(saved.games[1].favorite);
+        assert_eq!(saved.games[1].collections, ["Favorites", "RPG"]);
+        assert_eq!(saved.games[1].force_vga, Some(false));
+        assert_eq!(saved.games[1].fast_boot, Some(true));
+        assert!(saved.games[1].discs[0].pending_import().is_none());
+
+        assert_eq!(
+            fs::read_to_string(root.0.join("02/disc.cdi")).unwrap(),
+            "First Game"
+        );
+        assert_eq!(
+            fs::read_to_string(root.0.join("03/disc.cdi")).unwrap(),
+            "Patched Middle Image"
+        );
+        assert_eq!(
+            fs::read_to_string(root.0.join("04/disc.cdi")).unwrap(),
+            "Last Game"
+        );
+        // Old slot 03 image is preserved in recovery backup
+        let backup = saved.last_backup.unwrap().join("previous");
+        assert_eq!(
+            fs::read_to_string(backup.join("03/disc.cdi")).unwrap(),
+            "Original Middle"
+        );
+    }
+
+    #[test]
+    fn replace_disc_updates_single_disc_within_multidisc_game() {
+        let root = TestDir::new();
+        let src = TestDir::new();
+        cdi(&root.0, 1, "Old menu");
+        cdi(&root.0, 2, "Disc 1 Original");
+        cdi(&root.0, 3, "Disc 2 Original");
+        let catalog = r#"
+version = 2
+[[games]]
+title = "Shenmue"
+[[games.discs]]
+slot = 2
+disc = 1
+label = "Passport"
+[[games.discs]]
+slot = 3
+disc = 2
+label = "Chapter 1"
+"#;
+        write_text(&root.0.join(CATALOG_NAME), catalog).unwrap();
+
+        let replacement = src.0.join("shenmue_disc2_fixed.cdi");
+        write_text(&replacement, "Disc 2 Fixed").unwrap();
+
+        let mut draft = Card::scan(&root.0).unwrap();
+        assert_eq!(draft.games.len(), 1);
+        assert_eq!(draft.games[0].discs.len(), 2);
+
+        draft.replace_disc(0, 1, &replacement).unwrap();
+        assert!(draft.games[0].discs[0].pending_import().is_none());
+        assert!(draft.games[0].discs[1].pending_import().is_some());
+        assert_eq!(draft.games[0].discs[1].label, "Chapter 1");
+
+        let saved = draft.save_with(Path::new("unused"), fake_menu).unwrap();
+        assert_eq!(saved.games.len(), 1);
+        assert_eq!(saved.games[0].discs.len(), 2);
+        assert_eq!(saved.games[0].discs[0].label, "Passport");
+        assert_eq!(saved.games[0].discs[1].label, "Chapter 1");
+        assert_eq!(
+            fs::read_to_string(root.0.join("02/disc.cdi")).unwrap(),
+            "Disc 1 Original"
+        );
+        assert_eq!(
+            fs::read_to_string(root.0.join("03/disc.cdi")).unwrap(),
+            "Disc 2 Fixed"
+        );
     }
 }

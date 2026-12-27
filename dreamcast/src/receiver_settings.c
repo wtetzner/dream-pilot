@@ -201,18 +201,19 @@ static bool valid_header(const uint8_t header[HEADER_BYTES]) {
 
 static bool make_config(uint8_t config[PAYLOAD_BYTES], const char *name,
                         bool checkpoint, bool ntp_enabled,
-                        bool force_vga, uint8_t games_layout) {
+                        bool force_vga, bool fast_boot, uint8_t games_layout) {
     size_t length = strlen(name);
     if(!length || length > CONFIG_NAME_MAX - 3 ||
        games_layout >= RECEIVER_GAMES_LAYOUT_COUNT)
         return false;
     memset(config, 0xff, PAYLOAD_BYTES);
     memcpy(config, config_magic, sizeof(config_magic));
-    config[8] = 4;
+    config[8] = 5;
     config[9] = (uint8_t)length;
     memcpy(config + CONFIG_NAME_OFFSET, name, length);
     config[CONFIG_OPTIONS_OFFSET] = (uint8_t)((force_vga ? 1u : 0u) |
-                                              ((games_layout & 7u) << 1));
+                                              ((games_layout & 7u) << 1) |
+                                              (fast_boot ? 0x10u : 0u));
     config[CONFIG_NTP_OFFSET] = ntp_enabled ? 1 : 0;
     config[CONFIG_CHECKPOINT_OFFSET] = checkpoint ? 1 : 0;
     return true;
@@ -220,15 +221,17 @@ static bool make_config(uint8_t config[PAYLOAD_BYTES], const char *name,
 
 static bool read_config(const uint8_t *config, char name[CONFIG_NAME_MAX + 1],
                         bool *checkpoint_out, bool *ntp_enabled,
-                        bool *force_vga_out, uint8_t *games_layout_out) {
+                        bool *force_vga_out, bool *fast_boot_out,
+                        uint8_t *games_layout_out) {
     if(!config || memcmp(config, config_magic, sizeof(config_magic)) ||
-       config[8] < 1 || config[8] > 4)
+       config[8] < 1 || config[8] > 5)
         return false;
     size_t length = config[9];
     size_t max_name = CONFIG_NAME_MAX;
     bool checkpoint = true;
     bool ntp = true;
     bool force_vga = true;
+    bool fast_boot = false;
     uint8_t games_layout = RECEIVER_GAMES_LAYOUT_LIST;
     if(config[8] >= 2) {
         --max_name;
@@ -248,11 +251,14 @@ static bool read_config(const uint8_t *config, char name[CONFIG_NAME_MAX + 1],
     if(config[8] >= 4) {
         --max_name;
         uint8_t opts = config[CONFIG_OPTIONS_OFFSET];
+        uint8_t allowed_mask = config[8] >= 5 ? 0x1fu : 0x0fu;
         uint8_t layout = (uint8_t)((opts >> 1) & 7u);
-        if((opts & ~0x0fu) != 0 || layout >= RECEIVER_GAMES_LAYOUT_COUNT)
+        if((opts & (uint8_t)~allowed_mask) != 0 || layout >= RECEIVER_GAMES_LAYOUT_COUNT)
             return false;
         force_vga = (opts & 1u) != 0;
         games_layout = layout;
+        if(config[8] >= 5)
+            fast_boot = (opts & 0x10u) != 0;
     }
     if(!length || length > max_name || memchr(config + CONFIG_NAME_OFFSET, 0, length) ||
        !erased(config + CONFIG_NAME_OFFSET + length, max_name - length))
@@ -265,6 +271,8 @@ static bool read_config(const uint8_t *config, char name[CONFIG_NAME_MAX + 1],
         *ntp_enabled = ntp;
     if(force_vga_out)
         *force_vga_out = force_vga;
+    if(fast_boot_out)
+        *fast_boot_out = fast_boot;
     if(games_layout_out)
         *games_layout_out = games_layout;
     return true;
@@ -370,7 +378,7 @@ static enum receiver_settings_status find_slot(const struct flash_partition *par
         }
 
         char tz_name[CONFIG_NAME_MAX + 1];
-        bool valid_config = read_config(config, tz_name, NULL, NULL, NULL, NULL);
+        bool valid_config = read_config(config, tz_name, NULL, NULL, NULL, NULL, NULL);
         bool valid_name = read_name_record(name_block, NULL);
         if((valid_config || valid_name) &&
            (config ? valid_config : !partition->seen[id + CONFIG_BLOCK]) &&
@@ -455,7 +463,7 @@ static enum receiver_settings_status load_preferences(struct flash_partition *pa
         return RECEIVER_SETTINGS_MISSING;
     struct receiver_preferences loaded;
     if(!read_config(config, name, &loaded.checkpoint, &loaded.ntp_enabled,
-                    &loaded.force_vga, &loaded.games_layout) ||
+                    &loaded.force_vga, &loaded.fast_boot, &loaded.games_layout) ||
        !receiver_zone_find(name, &loaded.zone))
         return RECEIVER_SETTINGS_INVALID;
     *prefs = loaded;
@@ -467,7 +475,7 @@ static enum receiver_settings_status save_preferences(struct flash_partition *pa
     const char *name = receiver_zone_name(prefs->zone);
     uint8_t config[PAYLOAD_BYTES];
     if(!name || !make_config(config, name, prefs->checkpoint, prefs->ntp_enabled,
-                             prefs->force_vga, prefs->games_layout))
+                             prefs->force_vga, prefs->fast_boot, prefs->games_layout))
         return RECEIVER_SETTINGS_INVALID;
     struct slot_search slots;
     enum receiver_settings_status status = find_slot(partition, &slots);
@@ -483,11 +491,12 @@ static enum receiver_settings_status save_preferences(struct flash_partition *pa
     bool previous_checkpoint;
     bool previous_ntp;
     bool previous_force_vga;
+    bool previous_fast_boot;
     uint8_t previous_games_layout;
     /* An existing valid record with an unknown format might belong to a
        later version. Preserve it rather than overwriting it. */
     if(old && !read_config(old, previous, &previous_checkpoint, &previous_ntp,
-                           &previous_force_vga, &previous_games_layout))
+                           &previous_force_vga, &previous_fast_boot, &previous_games_layout))
         return RECEIVER_SETTINGS_INVALID;
     /* Older records already imply defaults. A version-only change is not
        reason to consume another physical block. */
@@ -495,6 +504,7 @@ static enum receiver_settings_status save_preferences(struct flash_partition *pa
                           previous_checkpoint != prefs->checkpoint ||
                           previous_ntp != prefs->ntp_enabled ||
                           previous_force_vga != prefs->force_vga ||
+                          previous_fast_boot != prefs->fast_boot ||
                           previous_games_layout != prefs->games_layout;
     bool first_missing = !logical_payload(partition, id);
     bool second_missing = !logical_payload(partition, id + 1);
@@ -525,6 +535,7 @@ enum receiver_settings_status receiver_settings_load(struct receiver_preferences
         .checkpoint = true,
         .ntp_enabled = true,
         .force_vga = true,
+        .fast_boot = false,
         .games_layout = RECEIVER_GAMES_LAYOUT_LIST,
     };
     struct flash_partition *partition = calloc(1, sizeof(*partition));
@@ -730,7 +741,7 @@ static enum receiver_settings_status save_name(struct flash_partition *partition
     if(config_missing) {
         const char *default_zone = receiver_zone_name(0);
         if(!default_zone || !make_config(default_config, default_zone, true, true,
-                                         true, RECEIVER_GAMES_LAYOUT_LIST))
+                                         true, false, RECEIVER_GAMES_LAYOUT_LIST))
             return RECEIVER_SETTINGS_INVALID;
     }
     bool first_missing = !logical_payload(partition, id);

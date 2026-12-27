@@ -432,13 +432,20 @@ static void check_system_tab(void) {
     event = connection_tap(&ui, UI_A, false, false, &snapshot);
     assert(event.action == UI_ACTION_SYSTEM_AUTOSTART && event.slot == 0);
 
-    // Force VGA toggle and Default games view cycling.
+    // Force VGA toggle, Fast Boot toggle, and Default games view cycling.
     goto_system_row(&ui, UI_SYSTEM_FORCE_VGA, &snapshot);
     event = connection_tap(&ui, UI_A, false, false, &snapshot);
     assert(event.action == UI_ACTION_FORCE_VGA && event.slot == 1);
     snapshot.force_vga = true;
     event = connection_tap(&ui, UI_A, false, false, &snapshot);
     assert(event.action == UI_ACTION_FORCE_VGA && event.slot == 0);
+
+    goto_system_row(&ui, UI_SYSTEM_FAST_BOOT, &snapshot);
+    event = connection_tap(&ui, UI_A, false, false, &snapshot);
+    assert(event.action == UI_ACTION_FAST_BOOT && event.slot == 1);
+    snapshot.fast_boot = true;
+    event = connection_tap(&ui, UI_A, false, false, &snapshot);
+    assert(event.action == UI_ACTION_FAST_BOOT && event.slot == 0);
 
     goto_system_row(&ui, UI_SYSTEM_GAMES_VIEW, &snapshot);
     event = connection_tap(&ui, UI_A, false, false, &snapshot);
@@ -1024,14 +1031,25 @@ static void check_games_sort_jump_and_views(void) {
     /* Non-VGA games sorted A-Z: Bangai-O (slot 4), Hydro Thunder (slot 3). */
     assert(ui.visible[0] == 2 && ui.visible[1] == 1);
 
-    /* One-shot Force VGA override on row 4 propagates to UI_ACTION_LAUNCH. */
+    /* One-shot Force VGA (row 4) and Fast Boot (row 5) overrides propagate to UI_ACTION_LAUNCH. */
     no_action(tap(&ui, UI_DOWN, false, false)); /* 4: Force VGA */
     no_action(tap(&ui, UI_A, false, false)); /* Force On */
     assert(ui.launch_vga_override == GDEMU_FORCE_VGA_ON);
+    no_action(tap(&ui, UI_DOWN, false, false)); /* 5: Fast Boot */
+    no_action(tap(&ui, UI_LEFT, false, false)); /* Force Off */
+    assert(ui.launch_fast_boot_override == GDEMU_FAST_BOOT_OFF);
+    no_action(tap(&ui, UI_RIGHT, false, false)); /* Default */
+    no_action(tap(&ui, UI_A, false, false)); /* Force On */
+    assert(ui.launch_fast_boot_override == GDEMU_FAST_BOOT_ON);
     no_action(tap(&ui, UI_B, false, false)); /* Close options */
     struct receiver_ui_event ev = tap(&ui, UI_A, false, false);
     assert(ev.action == UI_ACTION_LAUNCH && ev.slot == 4 &&
-           ev.vga_override == GDEMU_FORCE_VGA_ON);
+           ev.vga_override == GDEMU_FORCE_VGA_ON &&
+           ev.fast_boot_override == GDEMU_FAST_BOOT_ON);
+    /* Navigating resets both one-shot overrides. */
+    no_action(tap(&ui, UI_DOWN, false, false));
+    assert(ui.launch_vga_override == GDEMU_FORCE_VGA_DEFAULT &&
+           ui.launch_fast_boot_override == GDEMU_FAST_BOOT_DEFAULT);
 
     /* Metadata filter counts. */
     assert(receiver_ui_filter_game_count(UI_FILTER_NON_VGA) == 2);
