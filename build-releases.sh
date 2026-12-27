@@ -29,20 +29,61 @@ trap 'rm -rf -- "$work"' EXIT
 
 copy_client_dependency_notices() {
     local metadata="$work/cargo-metadata.json"
+    local dep_tree="$work/cargo-tree.txt"
     "$cargo_command" metadata --manifest-path client/Cargo.toml --format-version 1 \
         --locked --filter-platform "$1" > "$metadata"
-    "${PYTHON:-python3}" - "$metadata" "$package/notices" "$root/client/notices" <<'PY'
+    # cargo metadata includes inactive optional crates reachable through weak
+    # dependency features (e.g. iced_renderer's iced_wgpu?/image). Use cargo tree
+    # to capture the exact non-dev dependency set and active features built for
+    # this target.
+    "$cargo_command" tree --manifest-path client/Cargo.toml --locked \
+        --target "$1" --edges no-dev --prefix none --format $'{p}\t{f}' > "$dep_tree"
+    "${PYTHON:-python3}" - "$metadata" "$dep_tree" "$package/notices" "$root/client/notices" <<'PY'
 import hashlib
 import json
 from pathlib import Path
+import re
 from shutil import copyfile
 import sys
 
 metadata = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
-destination = Path(sys.argv[2])
-fallback_directory = Path(sys.argv[3])
-resolved_nodes = {node["id"]: node for node in metadata["resolve"]["nodes"]}
-dependencies = set(resolved_nodes).difference(metadata["workspace_members"])
+dep_tree = Path(sys.argv[2]).read_text(encoding="utf-8")
+destination = Path(sys.argv[3])
+fallback_directory = Path(sys.argv[4])
+workspace_members = set(metadata["workspace_members"])
+packages_by_nv = {}
+for package in metadata["packages"]:
+    if package["id"] in workspace_members:
+        continue
+    key = (package["name"], package["version"])
+    packages_by_nv.setdefault(key, []).append(package["id"])
+workspace_nvs = {
+    (package["name"], package["version"])
+    for package in metadata["packages"]
+    if package["id"] in workspace_members
+}
+tree_line_re = re.compile(r"^([A-Za-z0-9_-]+) v([^\s]+)(?: .*)?$")
+active_features = {}
+for raw_line in dep_tree.splitlines():
+    if not raw_line.strip():
+        continue
+    if "\t" not in raw_line:
+        raise SystemExit(f"Unexpected cargo tree line: {raw_line!r}")
+    pkg_part, feat_part = raw_line.split("\t", 1)
+    match = tree_line_re.match(pkg_part)
+    if not match:
+        raise SystemExit(f"Unexpected cargo tree package entry: {pkg_part!r}")
+    key = (match.group(1), match.group(2))
+    if key in workspace_nvs:
+        continue
+    matches = packages_by_nv.get(key)
+    if not matches or len(matches) != 1:
+        raise SystemExit(f"Could not resolve unique metadata entry for {key[0]} {key[1]}")
+    pkg_id = matches[0]
+    feat_text = feat_part.removesuffix(" (*)").strip()
+    feats = {f for f in feat_text.split(",") if f}
+    active_features.setdefault(pkg_id, set()).update(feats)
+dependencies = set(active_features)
 notice_prefixes = ("LICENSE", "LICENCE", "COPYING", "COPYRIGHT", "NOTICE")
 ignored_notice_dirs = {"tests", "benches", "examples"}
 cantarell_sha256 = "d15f25bcdaba2e25f54c32d4e29e68fedeb1b7a1d8fbc83f7c4475916e93b55f"
@@ -111,7 +152,7 @@ for crate in metadata["packages"]:
     if crate["id"] not in dependencies:
         continue
     source = Path(crate["manifest_path"]).parent
-    features = set(resolved_nodes[crate["id"]].get("features", ()))
+    features = active_features[crate["id"]]
     notices = {}
     for path in source.rglob("*"):
         if not path.is_file() or path.suffix == ".rs":
